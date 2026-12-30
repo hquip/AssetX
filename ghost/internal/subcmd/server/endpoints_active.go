@@ -40,7 +40,7 @@ import (
 const (
 	activeMaxTargets     = 500
 	activeMaxConcurrency = 1000
-	activeMaxRuntimeSec  = 600 // 10 min hard cap per request
+	activeMaxRuntimeSec  = 3600 // 60 min hard cap per async request (needed for full 65,535-port scans)
 	activeDefaultRuntime = 120 * time.Second
 )
 
