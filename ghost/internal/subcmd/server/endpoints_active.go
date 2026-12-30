@@ -237,7 +237,7 @@ type portscanReq struct {
 	PerHostConcurrency  int      `json:"per_host_concurrency"`
 	TimeoutMs           int      `json:"timeout_ms"`
 	RetryTimeoutMs      int      `json:"retry_timeout_ms"`
-	RetryPerPort        int      `json:"retry_per_port"`
+	RetryPerPort        *int     `json:"retry_per_port"`
 	GrabBanner          bool     `json:"grab_banner"`
 	BannerTimeoutMs     int      `json:"banner_timeout_ms"`
 	ServiceDetection    bool     `json:"service_detection"`
@@ -526,6 +526,10 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		}
 		return time.Duration(maxInt(ms, 100)) * time.Millisecond
 	}
+	retryPerPort := portscan.DefaultRetryPerPort
+	if req.RetryPerPort != nil {
+		retryPerPort = *req.RetryPerPort
+	}
 	cfg := portscan.Config{
 		Protocol:            req.Protocol,
 		Protocols:           req.Protocols,
@@ -543,7 +547,7 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		PerHostConcurrency:  req.PerHostConcurrency,
 		Timeout:             probeTimeout(req.TimeoutMs),
 		RetryTimeout:        probeTimeout(req.RetryTimeoutMs),
-		RetryPerPort:        req.RetryPerPort,
+		RetryPerPort:        retryPerPort,
 		GrabBanner:          req.GrabBanner,
 		BannerTimeout:       time.Duration(maxInt(req.BannerTimeoutMs, 100)) * time.Millisecond,
 		ServiceDetection:    req.ServiceDetection,
