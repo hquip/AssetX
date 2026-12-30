@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -468,14 +469,37 @@ func (s *Scanner) runSYNConfirmReport(
 	runJobBatch(confirmJobs, false)
 	if len(verifyJobs) > 0 {
 		phase1Ports := make([]int, 0, len(confirmJobs))
+		var canaryIP string
+		var canaryPort int
 		for _, r := range report.Results {
 			if r != nil && r.State == StateOpen {
 				phase1Ports = append(phase1Ports, r.Port)
+				if canaryPort == 0 && r.IP != "" && r.Port > 0 {
+					canaryIP = r.IP
+					canaryPort = r.Port
+				}
 			}
 		}
 		sort.Ints(phase1Ports)
 		fmt.Fprintf(os.Stderr, "[portscan] phase 1 (SYN) finished in %.2fs: %d open port(s) %v; verifying %d unverified port(s)...\n",
 			time.Since(startedAt).Seconds(), len(phase1Ports), phase1Ports, len(verifyJobs))
+		// Ensure outbound TCP connections are healthy before Phase 2 starts
+		// (prevents Phase 2 from probing low ports into a lingering egress drop window).
+		if canaryPort > 0 {
+			deadline := time.Now().Add(30 * time.Second)
+			for time.Now().Before(deadline) && ctx.Err() == nil {
+				d := net.Dialer{Timeout: 1500 * time.Millisecond}
+				c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(canaryIP, strconv.Itoa(canaryPort)))
+				if err == nil {
+					_ = c.Close()
+					break
+				}
+				select {
+				case <-time.After(3 * time.Second):
+				case <-ctx.Done():
+				}
+			}
+		}
 	}
 	// Phase 2: verify every silent/unverified port with slow TCP connect (PR #1 defaults).
 	runJobBatch(verifyJobs, true)
