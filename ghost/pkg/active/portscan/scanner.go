@@ -133,10 +133,14 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 		} else {
 			res = s.probeTCP(ctx, j.input, j.host, j.ip, j.port)
 		}
-		if res == nil || ctx.Err() != nil {
+		if res == nil || (ctx.Err() != nil && res.State != StateOpen) {
 			return
 		}
 		adaptive.feedback(res)
+		if res.State == StateOpen {
+			resultsCh <- res
+			return
+		}
 		select {
 		case resultsCh <- res:
 		case <-ctx.Done():
@@ -928,7 +932,7 @@ func (s *Scanner) probeUDP(ctx context.Context, input, host, ip string, port int
 			return &Result{Target: input, IP: ip, Port: port, Transport: "udp", State: classifyTCPError(err), Error: cleanError(err.Error()), Attempts: attempt, LatencyMS: time.Since(t0).Milliseconds(), Service: wellKnownService(port), Confidence: 0.1}
 		}
 		buf, readErr, err := s.exchangeUDP(ctx, conn, port, timeout)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && len(buf) == 0 {
 			return nil
 		}
 		if err != nil {

@@ -451,11 +451,22 @@ func TestCancelEstablishedTCPBannerRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	// Accept can return before the client finishes dialing. Keep the socket
+	// silent and give the client time to enter the banner read.
+	select {
+	case <-done:
+		t.Fatal("probe returned before cancellation")
+	case <-time.After(100 * time.Millisecond):
+	}
 	cancel()
 	select {
 	case report := <-done:
 		if report == nil || !report.Canceled {
 			t.Fatalf("expected canceled report, got %+v", report)
+		}
+		if report.Stats.Total != 1 || report.Stats.Completed != 1 || report.Stats.Open != 1 || report.Stats.Canceled != 0 ||
+			len(report.Results) != 1 || report.Results[0].State != StateOpen || report.Results[0].Transport != "tcp" {
+			t.Fatalf("cancellation lost the confirmed TCP port: stats=%+v results=%+v", report.Stats, report.Results)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel did not interrupt the banner read")
