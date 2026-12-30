@@ -7,6 +7,14 @@
 deploy/*.env
 !**/.env.example
 !deploy/*.env.example
+ghost/config.yaml
+ghost/runtime.env
+ghost/deployment-credentials.txt
+ghost/.ghost_node_id
+ghost/assetx.token
+ghost/data/
+ghost/ghost
+ghost/ghost_linux_*
 server/data/*.db
 server/data/*.db-wal
 server/data/*.db-shm

@@ -18,6 +18,7 @@ AI 客户端 / Claude / Codex  ◀─── /api/mcp & /api/ai/v1/* (xai_ 只读
 |---|---|
 | `server/` | 后端服务（Node.js 22 + Fastify 5 + TypeScript + PostgreSQL 18），含 Worker 读写隔离通道、触发器总览快照、资产质量治理、网站监控 Worker、规则引擎、邀请码与续费链接 |
 | `client/` | 前端控制台（React 18 + Vite 6 + TypeScript + Tailwind CSS） |
+| `ghost/` | Ghost 信息收集与资产推送核心引擎（Go 1.22+），支持多源子域/空间测绘、JS 抓取与敏感规则扫描、本地 SQLite Outbox 断点续传与内嵌管理面板（`/ghostpanel`） |
 | `mcp/` | 本地 stdio MCP 适配器，自动同步线上只读工具列表供 Claude Code / Codex / Cursor 等客户端调用 |
 | `tools/ghost-sync/` | Ghost `sessions.db` 只读历史与增量同步工具 |
 | `mobile-watch/` | 移动端资产（APP / 小程序 / 公众号）每日定时监控模块 |
@@ -87,7 +88,19 @@ npm install
 ASSETX_URL=https://assetx.example.com ASSETX_AI_TOKEN=xai_YOUR_TOKEN node index.js
 ```
 
-### 4. Ghost 数据同步
+### 4. Ghost 采集引擎编译与运行
+
+```bash
+cd ghost
+cp config.yaml.example config.yaml
+cp runtime.env.example runtime.env
+# 编辑 config.yaml 填入各测绘数据源 API Key，编辑 runtime.env 填入 ASSETX_URL 与 ASSETX_TOKEN
+
+go build -o ghost ./cmd/enscan
+./run.sh
+```
+
+### 5. Ghost 历史数据同步（可选）
 
 ```bash
 cd tools/ghost-sync

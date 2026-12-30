@@ -1,0 +1,93 @@
+{
+  "repository": "https://github.com/neouks/veo",
+  "commit": "f39bb544d92e067e981f3eaa5035b34a9cd91bf1",
+  "authorization": "User confirmed author permission to copy, modify and embed in Ghost on 2026-10-11. No license is asserted or invented.",
+  "files": [
+    {
+      "upstream": "pkg/fingerprint/engine.go",
+      "sha256": "33663bc3d0dafcbefb68d7ed48d1dd032cdbba86ef0b887f6c86740d1ae18e5e"
+    },
+    {
+      "upstream": "pkg/fingerprint/parser.go",
+      "sha256": "837611c60f513531a209cfe437e4cd2b7c365ea7b453116ecee4e2b17f071355"
+    },
+    {
+      "upstream": "pkg/fingerprint/rule_manager.go",
+      "sha256": "a8f614f201861a788c9dcd12abfed974ef7d58c151764f14fa2562a3f915116f"
+    },
+    {
+      "upstream": "pkg/fingerprint/output.go",
+      "sha256": "850bac27bb1bf1d1e60ffe8c70eeb602c7780c3d7d74383f4107366ada567bc6"
+    },
+    {
+      "upstream": "pkg/fingerprint/parser_test.go",
+      "sha256": "25b6ed6b27059d209a1a7870fa218bfee2d0a3429e178c2e447ecb0f01c53f44"
+    },
+    {
+      "upstream": "pkg/dirscan/generator.go",
+      "sha256": "a6aaac046bd248c3f742c9348f81f6b048166fd14ed776bcb9c896a3076f2b4a"
+    },
+    {
+      "upstream": "pkg/dirscan/filter.go",
+      "sha256": "fb348296b53ba1e334b14e21b45ec03f4846a44003fb9a3343de891aeb8c7d88"
+    },
+    {
+      "upstream": "pkg/dirscan/url_cleaner_test.go",
+      "sha256": "e9f7e5bb4c615b8b72a68283f8662f2c3ad57867fc995ae9d9df15e8fac121be"
+    },
+    {
+      "upstream": "pkg/dirscan/filter_static_test.go",
+      "sha256": "74f2a0032354a94bd464effb41946dc0e3d349a09346395c8c9ee867a162f033"
+    },
+    {
+      "upstream": "pkg/shared/common.go",
+      "sha256": "299702b6cdd877384cafd60692d2f55e331e31c6fb5eab6968a202113f4989a8"
+    },
+    {
+      "upstream": "pkg/shared/timeout.go",
+      "sha256": "98103e34973e9fa9243e814b0e54cbb2c592e5101df5caa53a8c182e5d2ecff5"
+    },
+    {
+      "upstream": "pkg/shared/common_static_test.go",
+      "sha256": "ae7ee6749f64c7aa256cb12bcddac5e0c7128d9a6d4517184e194ccda643ab47"
+    },
+    {
+      "upstream": "pkg/redirect/redirect.go",
+      "sha256": "ebdbf42123f561fff48b7d226f576b8999698be146d7ea4e28b9aa2fb94d98b6"
+    },
+    {
+      "upstream": "pkg/redirect/redirect_test.go",
+      "sha256": "737a3d8d117b70e29ad78a31f416b097a216aaef314a3233fe5b963484b3132f"
+    },
+    {
+      "upstream": "pkg/types/types.go",
+      "sha256": "808a16f047ab07373e1008c0b3857f2a27a3d0896cbe52f78d888b32dafcfb05"
+    },
+    {
+      "upstream": "pkg/logger/logger.go",
+      "sha256": "bf1e9e38c67353fb89e8f82a948ca5e0274550fa067a4c563d86835e6b167796"
+    },
+    {
+      "upstream": "pkg/formatter/formatter.go",
+      "sha256": "5b1d61b3e64aa72e55717730a97c088ff3385c807f03f71fa4ba7c0ec2070c48"
+    },
+    {
+      "upstream": "pkg/formatter/formatter_test.go",
+      "sha256": "fd2d80ff565905dcdd02b7d6b6ad8b4d6c45d9e2dfc1f7c18fabe8ceeadb6e5b"
+    },
+    {
+      "upstream": "config/fingerprint/finger.yaml",
+      "sha256": "2082d5e44d6dc18bf8fd42e15f3920ab5a823e81f9f5aefecf9fd775a0a456f3"
+    },
+    {
+      "upstream": "pkg/dirscan/engine.go",
+      "sha256": "b57b84f2ae00a2f3a6df6dbbf08b939425d85b3ab3b7bbada3db701e9982a14a",
+      "embedded_part": "LayerScanner, RunRecursiveScan, ExtractNextLevelTargets, RecursionCollector"
+    },
+    {
+      "upstream": "pkg/httpclient/httpclient.go",
+      "sha256": "121258f2cb6c78633e8b17275228ff25496cd158eb46d4f0cc77a445092f8560",
+      "embedded_part": "HTTPClientInterface and HeaderAwareClient"
+    }
+  ]
+}
