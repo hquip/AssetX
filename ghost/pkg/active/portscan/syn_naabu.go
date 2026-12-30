@@ -466,6 +466,17 @@ func (s *Scanner) runSYNConfirmReport(
 
 	// Phase 1: confirm SYN-discovered open ports immediately so fast results stream first.
 	runJobBatch(confirmJobs, false)
+	if len(verifyJobs) > 0 {
+		phase1Ports := make([]int, 0, len(confirmJobs))
+		for _, r := range report.Results {
+			if r != nil && r.State == StateOpen {
+				phase1Ports = append(phase1Ports, r.Port)
+			}
+		}
+		sort.Ints(phase1Ports)
+		fmt.Fprintf(os.Stderr, "[portscan] phase 1 (SYN) finished in %.2fs: %d open port(s) %v; verifying %d unverified port(s)...\n",
+			time.Since(startedAt).Seconds(), len(phase1Ports), phase1Ports, len(verifyJobs))
+	}
 	// Phase 2: verify every silent/unverified port with slow TCP connect (PR #1 defaults).
 	runJobBatch(verifyJobs, true)
 	if ctx.Err() != nil {

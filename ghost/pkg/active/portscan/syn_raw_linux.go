@@ -260,7 +260,7 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 	}
 
 	const (
-		windowSize = 500
+		windowSize = 4096
 		minRate    = 200
 		maxReplays = 2
 	)
@@ -301,9 +301,9 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 			nextSend = nextSend.Add(interval)
 		}
 
-		// Wait briefly for in-flight SYN-ACKs from this window.
+		// Brief settle wait for in-flight SYN-ACKs from this window (4096 ports -> 16 windows total).
 		select {
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(50 * time.Millisecond):
 		case <-ctx.Done():
 			return openPorts, closedPorts, unverified, ctx.Err()
 		}
