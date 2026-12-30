@@ -119,11 +119,88 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 	fallbackReason := ""
 	var synDiscovered *synDiscoveryResult
 
+	var preConfirmed map[ipPort][]*Result
 	attemptSYN, reason := s.shouldAttemptSYN(protocols)
 	if !attemptSYN {
 		fallbackReason = reason
 	} else {
-		discovered, synErr := s.runSYNDiscovery(ctx, hosts, ports)
+		// Stream SYN-discovered open ports through TCP confirmation immediately
+		// as SYN-ACKs arrive, rather than waiting for all 65,535 ports to finish.
+		hostsByIP := make(map[string][]*scanHost, len(hosts))
+		for _, h := range hosts {
+			hostsByIP[h.ip] = append(hostsByIP[h.ip], h)
+		}
+		portWanted := make(map[int]struct{}, len(ports))
+		for _, p := range ports {
+			portWanted[p] = struct{}{}
+		}
+		var streamMu sync.Mutex
+		preConfirmed = make(map[ipPort][]*Result)
+		streamStats := ScanStats{Total: total + skipped, Skipped: skipped}
+		for _, result := range s.cfg.ResumeResults {
+			incrementStats(&streamStats, result)
+		}
+		streamCh := make(chan ipPort, 256)
+		var streamWG sync.WaitGroup
+		streamWorkers := 16
+		if s.cfg.MaxConcurrency > 0 && s.cfg.MaxConcurrency < streamWorkers {
+			streamWorkers = s.cfg.MaxConcurrency
+		}
+		for i := 0; i < streamWorkers; i++ {
+			streamWG.Add(1)
+			go func() {
+				defer streamWG.Done()
+				for item := range streamCh {
+					if ctx.Err() != nil {
+						return
+					}
+					var confirmed []*Result
+					for _, h := range hostsByIP[item.ip] {
+						if _, done := h.resume[scanPort{port: item.port, transport: "tcp"}]; done {
+							continue
+						}
+						for _, t := range h.targets {
+							if _, ok := portWanted[item.port]; !ok && t.extraPort != item.port {
+								continue
+							}
+							res := s.probeTCP(ctx, t.input, t.host, h.ip, item.port)
+							if res == nil || (ctx.Err() != nil && res.State != StateOpen) {
+								continue
+							}
+							confirmed = append(confirmed, res)
+							streamMu.Lock()
+							streamStats.Completed++
+							incrementStats(&streamStats, res)
+							evStats := streamStats
+							streamMu.Unlock()
+							if progress != nil {
+								progress(ProgressEvent{
+									Done:   evStats.Completed + evStats.Skipped,
+									Total:  evStats.Total,
+									Result: res,
+									Stats:  evStats,
+								})
+							}
+						}
+					}
+					if len(confirmed) > 0 {
+						streamMu.Lock()
+						preConfirmed[item] = append(preConfirmed[item], confirmed...)
+						streamMu.Unlock()
+					}
+				}
+			}()
+		}
+		onOpen := func(ip string, port int) {
+			select {
+			case streamCh <- ipPort{ip: ip, port: port}:
+			default:
+				// Channel full; port will still be confirmed in runSYNConfirmReport.
+			}
+		}
+		discovered, synErr := s.runSYNDiscovery(ctx, hosts, ports, onOpen)
+		close(streamCh)
+		streamWG.Wait()
 		if synErr != nil {
 			if ctx.Err() != nil {
 				report := &ScanReport{
@@ -149,7 +226,7 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 	}
 
 	if synDiscovered != nil {
-		return s.runSYNConfirmReport(ctx, hosts, ports, protocols, total, skipped, started, startedAt, *synDiscovered, progress)
+		return s.runSYNConfirmReport(ctx, hosts, ports, protocols, total, skipped, started, startedAt, *synDiscovered, preConfirmed, progress)
 	}
 
 	resultsCh := make(chan *Result, 64)

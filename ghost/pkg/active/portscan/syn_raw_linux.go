@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate int) (synDiscoveryResult, error) {
+func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate int, onOpen func(ip string, port int)) (synDiscoveryResult, error) {
 	if initialRate <= 0 {
 		initialRate = DefaultSynRate
 	}
@@ -32,7 +32,12 @@ func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate i
 			// IPv6 raw SYN not yet implemented; skip so caller can handle or fall back.
 			return synDiscoveryResult{}, fmt.Errorf("raw SYN scan only supports IPv4 (got %q)", ipStr)
 		}
-		openPorts, closedPorts, unverifiedPorts, err := scanHostRawSYN(ctx, dstIP, ports, initialRate)
+		var hostOnOpen func(int)
+		if onOpen != nil {
+			ip := ipStr
+			hostOnOpen = func(port int) { onOpen(ip, port) }
+		}
+		openPorts, closedPorts, unverifiedPorts, err := scanHostRawSYN(ctx, dstIP, ports, initialRate, hostOnOpen)
 		if err != nil {
 			return synDiscoveryResult{}, err
 		}
@@ -114,7 +119,7 @@ func tcpChecksum(srcIP, dstIP net.IP, tcp []byte) uint16 {
 	return ^uint16(sum)
 }
 
-func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate int) (map[int]struct{}, map[int]struct{}, map[int]struct{}, error) {
+func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate int, onOpen func(port int)) (map[int]struct{}, map[int]struct{}, map[int]struct{}, error) {
 	srcIP, err := localIPv4For(dstIP)
 	if err != nil {
 		return nil, nil, nil, err
@@ -177,13 +182,20 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 				mu.Lock()
 				isScanPort := rDstPort == srcPort
 				isCanaryReply := canarySrcPort != 0 && rDstPort == canarySrcPort && rSrcPort == canaryPort
+				newlyOpen := false
 				if isScanPort {
+					if _, seen := openPorts[rSrcPort]; !seen {
+						newlyOpen = true
+					}
 					openPorts[rSrcPort] = struct{}{}
 					if canaryPort == 0 {
 						canaryPort = rSrcPort
 					}
 				}
 				mu.Unlock()
+				if newlyOpen && onOpen != nil {
+					onOpen(rSrcPort)
+				}
 				if isCanaryReply {
 					select {
 					case canaryCh <- struct{}{}:

@@ -126,7 +126,7 @@ func formatPortSpan(start, end int) string {
 	return strconv.Itoa(start) + "-" + strconv.Itoa(end)
 }
 
-func (s *Scanner) runSYNDiscovery(ctx context.Context, hosts []*scanHost, ports []int) (synDiscoveryResult, error) {
+func (s *Scanner) runSYNDiscovery(ctx context.Context, hosts []*scanHost, ports []int, onOpen func(ip string, port int)) (synDiscoveryResult, error) {
 	ipSet := make(map[string]struct{}, len(hosts))
 	ips := make([]string, 0, len(hosts))
 	portSet := make(map[int]struct{}, len(ports))
@@ -151,7 +151,7 @@ func (s *Scanner) runSYNDiscovery(ctx context.Context, hosts []*scanHost, ports 
 			}
 		}
 	}
-	return synRunnerFunc(ctx, ips, allPorts, s.cfg.SynRate)
+	return synRunnerFunc(ctx, ips, allPorts, s.cfg.SynRate, onOpen)
 }
 
 type naabuJSONLine struct {
@@ -244,6 +244,7 @@ func (s *Scanner) runSYNConfirmReport(
 	started time.Time,
 	startedAt time.Time,
 	synRes synDiscoveryResult,
+	preConfirmed map[ipPort][]*Result,
 	progress ReportProgressFunc,
 ) (*ScanReport, error) {
 	report := &ScanReport{
@@ -254,6 +255,16 @@ func (s *Scanner) runSYNConfirmReport(
 	}
 	for _, result := range s.cfg.ResumeResults {
 		incrementStats(&report.Stats, result)
+	}
+	for _, list := range preConfirmed {
+		for _, r := range list {
+			if r == nil {
+				continue
+			}
+			report.Results = append(report.Results, r)
+			report.Stats.Completed++
+			incrementStats(&report.Stats, r)
+		}
 	}
 
 	var confirmJobs []scanJob
@@ -280,6 +291,9 @@ func (s *Scanner) runSYNConfirmReport(
 					}
 					if proto == "tcp" {
 						key := ipPort{ip: h.ip, port: p}
+						if _, already := preConfirmed[key]; already {
+							continue
+						}
 						if _, found := synRes.open[key]; found {
 							// Phase 1: immediately confirm SYN-discovered open ports.
 							confirmJobs = append(confirmJobs, job)

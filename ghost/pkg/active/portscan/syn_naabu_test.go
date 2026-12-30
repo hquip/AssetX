@@ -94,7 +94,7 @@ func TestSYNDiscoveryAndTCPConfirmation(t *testing.T) {
 	_ = closedLn.Close()
 
 	hasRawSocketPrivilegeFunc = func() bool { return true }
-	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int) (synDiscoveryResult, error) {
+	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int, onOpen func(ip string, port int)) (synDiscoveryResult, error) {
 		return synDiscoveryResult{
 			open: map[ipPort]struct{}{
 				{ip: "127.0.0.1", port: openPort}: {},
@@ -158,7 +158,7 @@ func TestSYNFallbackOnNaabuError(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	hasRawSocketPrivilegeFunc = func() bool { return true }
-	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int) (synDiscoveryResult, error) {
+	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int, onOpen func(ip string, port int)) (synDiscoveryResult, error) {
 		return synDiscoveryResult{}, errors.New("raw socket open failed")
 	}
 
@@ -179,5 +179,76 @@ func TestSYNFallbackOnNaabuError(t *testing.T) {
 	}
 	if report.Stats.Open != 1 {
 		t.Fatalf("Stats.Open = %d, want 1", report.Stats.Open)
+	}
+}
+
+func TestSYNStreamingOpenBeforeDiscoveryEnds(t *testing.T) {
+	origPriv := hasRawSocketPrivilegeFunc
+	origRun := synRunnerFunc
+	defer func() {
+		hasRawSocketPrivilegeFunc = origPriv
+		synRunnerFunc = origRun
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	openPort := ln.Addr().(*net.TCPAddr).Port
+
+	streamedCh := make(chan int, 4)
+	hasRawSocketPrivilegeFunc = func() bool { return true }
+	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int, onOpen func(ip string, port int)) (synDiscoveryResult, error) {
+		if onOpen != nil {
+			onOpen("127.0.0.1", openPort)
+		}
+		select {
+		case p := <-streamedCh:
+			if p != openPort {
+				t.Errorf("streamed port = %d, want %d", p, openPort)
+			}
+		case <-time.After(3 * time.Second):
+			t.Errorf("open port was not streamed via progress before SYN discovery returned")
+		}
+		return synDiscoveryResult{
+			open: map[ipPort]struct{}{
+				{ip: "127.0.0.1", port: openPort}: {},
+			},
+		}, nil
+	}
+
+	var progressOpenCount int
+	s := New(Config{
+		Ports:    []int{openPort},
+		ScanType: ScanTypeAuto,
+		Timeout:  time.Second,
+	})
+	report, err := s.RunReport(context.Background(), []string{"127.0.0.1"}, func(ev ProgressEvent) {
+		if ev.Result != nil && ev.Result.State == StateOpen {
+			progressOpenCount++
+			select {
+			case streamedCh <- ev.Result.Port:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunReport error: %v", err)
+	}
+	if progressOpenCount != 1 {
+		t.Fatalf("progressOpenCount = %d, want 1 (no duplicates)", progressOpenCount)
+	}
+	if report.Stats.Open != 1 || len(report.Results) != 1 {
+		t.Fatalf("unexpected report: open=%d results=%d", report.Stats.Open, len(report.Results))
 	}
 }
