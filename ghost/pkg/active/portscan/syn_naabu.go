@@ -21,6 +21,12 @@ type ipPort struct {
 	port int
 }
 
+type synDiscoveryResult struct {
+	open       map[ipPort]struct{}
+	closed     map[ipPort]struct{}
+	unverified map[ipPort]struct{}
+}
+
 // Package-level hooks for unit testing.
 var (
 	hasRawSocketPrivilegeFunc = defaultHasRawSocketPrivilege
@@ -119,7 +125,7 @@ func formatPortSpan(start, end int) string {
 	return strconv.Itoa(start) + "-" + strconv.Itoa(end)
 }
 
-func (s *Scanner) runSYNDiscovery(ctx context.Context, hosts []*scanHost, ports []int) (map[ipPort]struct{}, error) {
+func (s *Scanner) runSYNDiscovery(ctx context.Context, hosts []*scanHost, ports []int) (synDiscoveryResult, error) {
 	ipSet := make(map[string]struct{}, len(hosts))
 	ips := make([]string, 0, len(hosts))
 	portSet := make(map[int]struct{}, len(ports))
@@ -236,14 +242,15 @@ func (s *Scanner) runSYNConfirmReport(
 	total, skipped int,
 	started time.Time,
 	startedAt time.Time,
-	synDiscovered map[ipPort]struct{},
+	synRes synDiscoveryResult,
 	progress ReportProgressFunc,
 ) (*ScanReport, error) {
 	report := &ScanReport{
-		StartedAt: started,
-		Results:   append([]*Result(nil), s.cfg.ResumeResults...),
-		Stats:     ScanStats{Total: total + skipped, Skipped: skipped},
-		ScanType:  ScanTypeSYN,
+		StartedAt:  started,
+		Results:    append([]*Result(nil), s.cfg.ResumeResults...),
+		Stats:      ScanStats{Total: total + skipped, Skipped: skipped},
+		ScanType:   ScanTypeSYN,
+		Incomplete: len(synRes.unverified) > 0,
 	}
 	for _, result := range s.cfg.ResumeResults {
 		incrementStats(&report.Stats, result)
@@ -251,6 +258,7 @@ func (s *Scanner) runSYNConfirmReport(
 
 	var confirmJobs []scanJob
 	synClosedCount := 0
+	synFilteredCount := 0
 	for _, h := range hosts {
 		for _, t := range h.targets {
 			targetPorts := ports
@@ -263,16 +271,32 @@ func (s *Scanner) runSYNConfirmReport(
 						continue
 					}
 					if proto == "tcp" {
-						if _, found := synDiscovered[ipPort{ip: h.ip, port: p}]; !found {
-							synClosedCount++
+						key := ipPort{ip: h.ip, port: p}
+						if _, found := synRes.open[key]; !found {
+							state := StateFiltered
+							if _, isClosed := synRes.closed[key]; isClosed {
+								state = StateClosed
+								synClosedCount++
+							} else {
+								synFilteredCount++
+							}
 							if s.cfg.IncludeNonOpen {
-								report.Results = append(report.Results, &Result{
+								res := &Result{
 									Target:    t.input,
 									IP:        h.ip,
 									Port:      p,
 									Transport: "tcp",
-									State:     StateClosed,
-								})
+									State:     state,
+								}
+								report.Results = append(report.Results, res)
+								if progress != nil {
+									progress(ProgressEvent{
+										Done:   report.Stats.Completed + synClosedCount + synFilteredCount,
+										Total:  report.Stats.Total,
+										Result: res,
+										Stats:  report.Stats,
+									})
+								}
 							}
 							continue
 						}
@@ -290,8 +314,9 @@ func (s *Scanner) runSYNConfirmReport(
 		}
 	}
 
-	report.Stats.Completed += synClosedCount
+	report.Stats.Completed += synClosedCount + synFilteredCount
 	report.Stats.Closed += synClosedCount
+	report.Stats.Filtered += synFilteredCount
 
 	if len(confirmJobs) > 0 {
 		resultsCh := make(chan *Result, 64)

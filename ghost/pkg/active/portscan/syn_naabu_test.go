@@ -94,9 +94,14 @@ func TestSYNDiscoveryAndTCPConfirmation(t *testing.T) {
 	_ = closedLn.Close()
 
 	hasRawSocketPrivilegeFunc = func() bool { return true }
-	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int) (map[ipPort]struct{}, error) {
-		return map[ipPort]struct{}{
-			{ip: "127.0.0.1", port: openPort}: {},
+	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int) (synDiscoveryResult, error) {
+		return synDiscoveryResult{
+			open: map[ipPort]struct{}{
+				{ip: "127.0.0.1", port: openPort}: {},
+			},
+			closed: map[ipPort]struct{}{
+				{ip: "127.0.0.1", port: closedPort}: {},
+			},
 		}, nil
 	}
 
@@ -153,8 +158,8 @@ func TestSYNFallbackOnNaabuError(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	hasRawSocketPrivilegeFunc = func() bool { return true }
-	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int) (map[ipPort]struct{}, error) {
-		return nil, errors.New("raw socket open failed")
+	synRunnerFunc = func(ctx context.Context, ips []string, ports []int, rate int) (synDiscoveryResult, error) {
+		return synDiscoveryResult{}, errors.New("raw socket open failed")
 	}
 
 	s := New(Config{

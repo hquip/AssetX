@@ -14,29 +14,43 @@ import (
 	"time"
 )
 
-func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate int) (map[ipPort]struct{}, error) {
+func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate int) (synDiscoveryResult, error) {
 	if initialRate <= 0 {
 		initialRate = DefaultSynRate
 	}
-	discovered := make(map[ipPort]struct{})
+	res := synDiscoveryResult{
+		open:       make(map[ipPort]struct{}),
+		closed:     make(map[ipPort]struct{}),
+		unverified: make(map[ipPort]struct{}),
+	}
 	for _, ipStr := range ips {
 		if ctx.Err() != nil {
-			return discovered, ctx.Err()
+			return res, ctx.Err()
 		}
 		dstIP := net.ParseIP(ipStr).To4()
 		if dstIP == nil {
 			// IPv6 raw SYN not yet implemented; skip so caller can handle or fall back.
-			return nil, fmt.Errorf("raw SYN scan only supports IPv4 (got %q)", ipStr)
+			return synDiscoveryResult{}, fmt.Errorf("raw SYN scan only supports IPv4 (got %q)", ipStr)
 		}
-		openPorts, err := scanHostRawSYN(ctx, dstIP, ports, initialRate)
+		openPorts, closedPorts, unverifiedPorts, err := scanHostRawSYN(ctx, dstIP, ports, initialRate)
 		if err != nil {
-			return nil, err
+			return synDiscoveryResult{}, err
 		}
 		for p := range openPorts {
-			discovered[ipPort{ip: ipStr, port: p}] = struct{}{}
+			res.open[ipPort{ip: ipStr, port: p}] = struct{}{}
+		}
+		for p := range closedPorts {
+			if _, ok := openPorts[p]; !ok {
+				res.closed[ipPort{ip: ipStr, port: p}] = struct{}{}
+			}
+		}
+		for p := range unverifiedPorts {
+			if _, ok := openPorts[p]; !ok {
+				res.unverified[ipPort{ip: ipStr, port: p}] = struct{}{}
+			}
 		}
 	}
-	return discovered, nil
+	return res, nil
 }
 
 func localIPv4For(dst net.IP) (net.IP, error) {
@@ -100,15 +114,15 @@ func tcpChecksum(srcIP, dstIP net.IP, tcp []byte) uint16 {
 	return ^uint16(sum)
 }
 
-func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate int) (map[int]struct{}, error) {
+func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate int) (map[int]struct{}, map[int]struct{}, map[int]struct{}, error) {
 	srcIP, err := localIPv4For(dstIP)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
 	if err != nil {
-		return nil, fmt.Errorf("open raw TCP socket: %w", err)
+		return nil, nil, nil, fmt.Errorf("open raw TCP socket: %w", err)
 	}
 	defer syscall.Close(fd)
 
@@ -122,6 +136,7 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 	var (
 		mu            sync.Mutex
 		openPorts     = make(map[int]struct{})
+		closedPorts   = make(map[int]struct{})
 		canaryPort    int
 		canarySrcPort uint16
 		canaryCh      = make(chan struct{}, 8)
@@ -157,25 +172,28 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 			rSrcPort := int(binary.BigEndian.Uint16(tcp[0:2]))
 			rDstPort := binary.BigEndian.Uint16(tcp[2:4])
 			flags := tcp[13]
-			// SYN (0x02) + ACK (0x10)
-			if (flags & 0x12) != 0x12 {
-				continue
-			}
-			mu.Lock()
-			isScanPort := rDstPort == srcPort
-			isCanaryReply := canarySrcPort != 0 && rDstPort == canarySrcPort && rSrcPort == canaryPort
-			if isScanPort {
-				openPorts[rSrcPort] = struct{}{}
-				if canaryPort == 0 {
-					canaryPort = rSrcPort
+			// SYN (0x02) + ACK (0x10) or RST (0x04)
+			if (flags & 0x12) == 0x12 {
+				mu.Lock()
+				isScanPort := rDstPort == srcPort
+				isCanaryReply := canarySrcPort != 0 && rDstPort == canarySrcPort && rSrcPort == canaryPort
+				if isScanPort {
+					openPorts[rSrcPort] = struct{}{}
+					if canaryPort == 0 {
+						canaryPort = rSrcPort
+					}
 				}
-			}
-			mu.Unlock()
-			if isCanaryReply {
-				select {
-				case canaryCh <- struct{}{}:
-				default:
+				mu.Unlock()
+				if isCanaryReply {
+					select {
+					case canaryCh <- struct{}{}:
+					default:
+					}
 				}
+			} else if (flags&0x04) != 0 && rDstPort == srcPort {
+				mu.Lock()
+				closedPorts[rSrcPort] = struct{}{}
+				mu.Unlock()
 			}
 		}
 	}()
@@ -224,13 +242,13 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 	}
 
 	waitForCanaryRecovery := func(cp int) bool {
-		deadline := time.Now().Add(45 * time.Second)
+		deadline := time.Now().Add(60 * time.Second)
 		for time.Now().Before(deadline) {
 			if ctx.Err() != nil {
 				return false
 			}
 			select {
-			case <-time.After(3 * time.Second):
+			case <-time.After(5 * time.Second):
 			case <-ctx.Done():
 				return false
 			}
@@ -242,21 +260,23 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 	}
 
 	const (
-		windowSize = 500
+		windowSize = 250
 		minRate    = 150
+		maxReplays = 6
 	)
 	currentRate := initialRate
 	if currentRate < minRate {
 		currentRate = minRate
 	}
 
+	unverified := make(map[int]struct{})
 	verifiedIdx := 0
 	idx := 0
 	replaysForWindow := 0
 
 	for idx < len(ports) {
 		if ctx.Err() != nil {
-			return openPorts, ctx.Err()
+			return openPorts, closedPorts, unverified, ctx.Err()
 		}
 		interval := time.Second / time.Duration(currentRate)
 		if interval < 100*time.Microsecond {
@@ -267,23 +287,35 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 			windowEnd = len(ports)
 		}
 
-		nextSend := time.Now()
-		for i := idx; i < windowEnd; i++ {
-			if ctx.Err() != nil {
-				return openPorts, ctx.Err()
+		// Two spaced passes per 250-port window (500 SYNs total) so transient
+		// single-packet drops don't miss an open port.
+		for pass := 0; pass < 2; pass++ {
+			nextSend := time.Now()
+			for i := idx; i < windowEnd; i++ {
+				if ctx.Err() != nil {
+					return openPorts, closedPorts, unverified, ctx.Err()
+				}
+				if pass > 0 {
+					mu.Lock()
+					_, already := openPorts[ports[i]]
+					mu.Unlock()
+					if already {
+						continue
+					}
+				}
+				if now := time.Now(); now.Before(nextSend) {
+					time.Sleep(nextSend.Sub(now))
+				}
+				_ = sendSYN(ports[i])
+				nextSend = nextSend.Add(interval)
 			}
-			if now := time.Now(); now.Before(nextSend) {
-				time.Sleep(nextSend.Sub(now))
-			}
-			_ = sendSYN(ports[i])
-			nextSend = nextSend.Add(interval)
 		}
 
 		// Wait briefly for in-flight SYN-ACKs from this window.
 		select {
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(250 * time.Millisecond):
 		case <-ctx.Done():
-			return openPorts, ctx.Err()
+			return openPorts, closedPorts, unverified, ctx.Err()
 		}
 
 		mu.Lock()
@@ -295,21 +327,35 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 				verifiedIdx = windowEnd
 				idx = windowEnd
 				replaysForWindow = 0
-			} else if replaysForWindow < 5 {
+			} else if replaysForWindow < maxReplays {
 				// Drop window detected! Back off, wait for recovery, and replay unverified window.
 				replaysForWindow++
 				if currentRate > minRate {
-					currentRate = currentRate / 2
+					currentRate = currentRate * 2 / 3
 					if currentRate < minRate {
 						currentRate = minRate
 					}
 				}
 				if !waitForCanaryRecovery(cp) {
-					return openPorts, ctx.Err()
+					if ctx.Err() != nil {
+						return openPorts, closedPorts, unverified, ctx.Err()
+					}
+					// Recovery timed out: mark remaining ports in this window unverified.
+					for i := verifiedIdx; i < windowEnd; i++ {
+						unverified[ports[i]] = struct{}{}
+					}
+					verifiedIdx = windowEnd
+					idx = windowEnd
+					replaysForWindow = 0
+					continue
 				}
 				idx = verifiedIdx
 			} else {
-				// Avoid infinite loop if canary itself went down.
+				// Could not verify this window after maxReplays: mark ports unverified
+				// instead of silently reporting them as closed.
+				for i := verifiedIdx; i < windowEnd; i++ {
+					unverified[ports[i]] = struct{}{}
+				}
 				verifiedIdx = windowEnd
 				idx = windowEnd
 				replaysForWindow = 0
@@ -331,6 +377,10 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 	for p := range openPorts {
 		result[p] = struct{}{}
 	}
+	closed := make(map[int]struct{}, len(closedPorts))
+	for p := range closedPorts {
+		closed[p] = struct{}{}
+	}
 	mu.Unlock()
-	return result, nil
+	return result, closed, unverified, nil
 }

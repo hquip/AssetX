@@ -27,7 +27,7 @@ const (
 	DefaultTimeout            = 1500 * time.Millisecond
 	DefaultRetryTimeout       = 1500 * time.Millisecond
 	DefaultRetryPerPort       = 1
-	DefaultSynRate            = 300
+	DefaultSynRate            = 350
 	DefaultNaabuPath          = "naabu"
 
 	ScanTypeAuto    = "auto"
@@ -247,6 +247,7 @@ type ScanReport struct {
 	FinishedAt     time.Time     `json:"finished_at"`
 	DurationMS     int64         `json:"duration_ms"`
 	Canceled       bool          `json:"canceled"`
+	Incomplete     bool          `json:"incomplete,omitempty"`
 	ScanType       string        `json:"scan_type,omitempty"`
 	FallbackReason string        `json:"fallback_reason,omitempty"`
 }

@@ -117,7 +117,7 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 	startedAt := time.Now()
 	scanTypeUsed := ScanTypeConnect
 	fallbackReason := ""
-	var synDiscovered map[ipPort]struct{}
+	var synDiscovered *synDiscoveryResult
 
 	attemptSYN, reason := s.shouldAttemptSYN(protocols)
 	if !attemptSYN {
@@ -144,12 +144,12 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 			fallbackReason = synErr.Error()
 		} else {
 			scanTypeUsed = ScanTypeSYN
-			synDiscovered = discovered
+			synDiscovered = &discovered
 		}
 	}
 
 	if synDiscovered != nil {
-		return s.runSYNConfirmReport(ctx, hosts, ports, protocols, total, skipped, started, startedAt, synDiscovered, progress)
+		return s.runSYNConfirmReport(ctx, hosts, ports, protocols, total, skipped, started, startedAt, *synDiscovered, progress)
 	}
 
 	resultsCh := make(chan *Result, 64)

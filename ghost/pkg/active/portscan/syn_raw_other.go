@@ -7,6 +7,6 @@ import (
 	"errors"
 )
 
-func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate int) (map[ipPort]struct{}, error) {
-	return nil, errors.New("raw SYN scan is only supported on Linux; falling back to TCP connect")
+func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate int) (synDiscoveryResult, error) {
+	return synDiscoveryResult{}, errors.New("raw SYN scan is only supported on Linux; falling back to TCP connect")
 }
