@@ -27,7 +27,7 @@ const (
 	DefaultTimeout            = 1500 * time.Millisecond
 	DefaultRetryTimeout       = 1500 * time.Millisecond
 	DefaultRetryPerPort       = 1
-	DefaultSynRate            = 350
+	DefaultSynRate            = 1000
 	DefaultNaabuPath          = "naabu"
 
 	ScanTypeAuto    = "auto"

@@ -635,7 +635,7 @@ func portscanResponse(report *portscan.ScanReport, targets []string, includeNonO
 		response["stats"] = report.Stats
 		response["hosts"] = report.Hosts
 		response["duration_ms"] = report.DurationMS
-		response["truncated"] = report.Canceled
+		response["truncated"] = report.Canceled || report.Incomplete
 	}
 	return response
 }

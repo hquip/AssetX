@@ -260,9 +260,9 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 	}
 
 	const (
-		windowSize = 250
-		minRate    = 150
-		maxReplays = 6
+		windowSize = 500
+		minRate    = 200
+		maxReplays = 2
 	)
 	currentRate := initialRate
 	if currentRate < minRate {
@@ -287,28 +287,18 @@ func scanHostRawSYN(ctx context.Context, dstIP net.IP, ports []int, initialRate 
 			windowEnd = len(ports)
 		}
 
-		// Two spaced passes per 250-port window (500 SYNs total) so transient
-		// single-packet drops don't miss an open port.
-		for pass := 0; pass < 2; pass++ {
-			nextSend := time.Now()
-			for i := idx; i < windowEnd; i++ {
-				if ctx.Err() != nil {
-					return openPorts, closedPorts, unverified, ctx.Err()
-				}
-				if pass > 0 {
-					mu.Lock()
-					_, already := openPorts[ports[i]]
-					mu.Unlock()
-					if already {
-						continue
-					}
-				}
-				if now := time.Now(); now.Before(nextSend) {
-					time.Sleep(nextSend.Sub(now))
-				}
-				_ = sendSYN(ports[i])
-				nextSend = nextSend.Add(interval)
+		// Fast single SYN pass per window; any port that gives neither SYN-ACK
+		// nor RST is verified in Phase 2 by the slow TCP connect pass.
+		nextSend := time.Now()
+		for i := idx; i < windowEnd; i++ {
+			if ctx.Err() != nil {
+				return openPorts, closedPorts, unverified, ctx.Err()
 			}
+			if now := time.Now(); now.Before(nextSend) {
+				time.Sleep(nextSend.Sub(now))
+			}
+			_ = sendSYN(ports[i])
+			nextSend = nextSend.Add(interval)
 		}
 
 		// Wait briefly for in-flight SYN-ACKs from this window.

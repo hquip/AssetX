@@ -257,8 +257,8 @@ func (s *Scanner) runSYNConfirmReport(
 	}
 
 	var confirmJobs []scanJob
+	var verifyJobs []scanJob
 	synClosedCount := 0
-	synFilteredCount := 0
 	for _, h := range hosts {
 		for _, t := range h.targets {
 			targetPorts := ports
@@ -270,28 +270,36 @@ func (s *Scanner) runSYNConfirmReport(
 					if _, done := h.resume[scanPort{port: p, transport: proto}]; done {
 						continue
 					}
+					job := scanJob{
+						input:     t.input,
+						host:      t.host,
+						ip:        h.ip,
+						port:      p,
+						transport: proto,
+						address:   h,
+					}
 					if proto == "tcp" {
 						key := ipPort{ip: h.ip, port: p}
-						if _, found := synRes.open[key]; !found {
-							state := StateFiltered
-							if _, isClosed := synRes.closed[key]; isClosed {
-								state = StateClosed
-								synClosedCount++
-							} else {
-								synFilteredCount++
-							}
+						if _, found := synRes.open[key]; found {
+							// Phase 1: immediately confirm SYN-discovered open ports.
+							confirmJobs = append(confirmJobs, job)
+							continue
+						}
+						if _, isClosed := synRes.closed[key]; isClosed {
+							// Verified closed by TCP RST during SYN pass.
+							synClosedCount++
 							if s.cfg.IncludeNonOpen {
 								res := &Result{
 									Target:    t.input,
 									IP:        h.ip,
 									Port:      p,
 									Transport: "tcp",
-									State:     state,
+									State:     StateClosed,
 								}
 								report.Results = append(report.Results, res)
 								if progress != nil {
 									progress(ProgressEvent{
-										Done:   report.Stats.Completed + synClosedCount + synFilteredCount,
+										Done:   report.Stats.Completed + synClosedCount,
 										Total:  report.Stats.Total,
 										Result: res,
 										Stats:  report.Stats,
@@ -300,39 +308,58 @@ func (s *Scanner) runSYNConfirmReport(
 							}
 							continue
 						}
+						// No reply during SYN pass (silent or dropped): must be verified
+						// in Phase 2 using TCP connect with PR #1's defaults.
+						verifyJobs = append(verifyJobs, job)
+						continue
 					}
-					confirmJobs = append(confirmJobs, scanJob{
-						input:     t.input,
-						host:      t.host,
-						ip:        h.ip,
-						port:      p,
-						transport: proto,
-						address:   h,
-					})
+					verifyJobs = append(verifyJobs, job)
 				}
 			}
 		}
 	}
 
-	report.Stats.Completed += synClosedCount + synFilteredCount
+	report.Stats.Completed += synClosedCount
 	report.Stats.Closed += synClosedCount
-	report.Stats.Filtered += synFilteredCount
+	if progress != nil && len(confirmJobs) == 0 && len(verifyJobs) == 0 {
+		progress(ProgressEvent{
+			Done:  report.Stats.Completed + report.Stats.Skipped,
+			Total: report.Stats.Total,
+			Stats: report.Stats,
+		})
+	}
 
-	if len(confirmJobs) > 0 {
+	runJobBatch := func(jobs []scanJob, usePerHostGate bool) {
+		if len(jobs) == 0 {
+			return
+		}
 		resultsCh := make(chan *Result, 64)
 		workerCount := s.cfg.MaxConcurrency
-		if workerCount > len(confirmJobs) {
-			workerCount = len(confirmJobs)
+		if workerCount > len(jobs) {
+			workerCount = len(jobs)
 		}
 		if workerCount < 1 {
 			workerCount = 1
 		}
-		jobCh := make(chan scanJob, len(confirmJobs))
-		for _, j := range confirmJobs {
-			jobCh <- j
-		}
-		close(jobCh)
+		jobCh := make(chan scanJob, workerCount*2)
+		go func() {
+			defer close(jobCh)
+			for _, j := range jobs {
+				select {
+				case jobCh <- j:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
 
+		adaptive := newAdaptiveGate(s.cfg)
+		hostSems := make(map[*scanHost]chan struct{}, len(hosts))
+		if usePerHostGate && s.cfg.PerHostConcurrency > 0 {
+			for _, h := range hosts {
+				hostSems[h] = make(chan struct{}, s.cfg.PerHostConcurrency)
+			}
+		}
 		var wg sync.WaitGroup
 		for i := 0; i < workerCount; i++ {
 			wg.Add(1)
@@ -342,11 +369,35 @@ func (s *Scanner) runSYNConfirmReport(
 					if ctx.Err() != nil {
 						return
 					}
+					var hsem chan struct{}
+					if usePerHostGate {
+						if !adaptive.acquire(ctx) {
+							return
+						}
+						hsem = hostSems[j.address]
+						if hsem != nil {
+							select {
+							case hsem <- struct{}{}:
+							case <-ctx.Done():
+								adaptive.release()
+								return
+							}
+						}
+					}
 					var res *Result
 					if j.transport == "udp" {
 						res = s.probeUDP(ctx, j.input, j.host, j.ip, j.port)
 					} else {
 						res = s.probeTCP(ctx, j.input, j.host, j.ip, j.port)
+					}
+					if usePerHostGate {
+						if hsem != nil {
+							<-hsem
+						}
+						if res != nil {
+							adaptive.feedback(res)
+						}
+						adaptive.release()
 					}
 					if res == nil || (ctx.Err() != nil && res.State != StateOpen) {
 						return
@@ -372,7 +423,9 @@ func (s *Scanner) runSYNConfirmReport(
 			if r == nil {
 				continue
 			}
-			report.Results = append(report.Results, r)
+			if r.State == StateOpen || s.cfg.IncludeNonOpen {
+				report.Results = append(report.Results, r)
+			}
 			report.Stats.Completed++
 			incrementStats(&report.Stats, r)
 			elapsed := time.Since(startedAt).Seconds()
@@ -389,6 +442,14 @@ func (s *Scanner) runSYNConfirmReport(
 				})
 			}
 		}
+	}
+
+	// Phase 1: confirm SYN-discovered open ports immediately so fast results stream first.
+	runJobBatch(confirmJobs, false)
+	// Phase 2: verify every silent/unverified port with slow TCP connect (PR #1 defaults).
+	runJobBatch(verifyJobs, true)
+	if ctx.Err() != nil {
+		report.Incomplete = true
 	}
 
 	if elapsed := time.Since(startedAt).Seconds(); elapsed > 0 {
