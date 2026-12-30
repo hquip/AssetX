@@ -133,6 +133,9 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 		} else {
 			res = s.probeTCP(ctx, j.input, j.host, j.ip, j.port)
 		}
+		if res == nil || ctx.Err() != nil {
+			return
+		}
 		adaptive.feedback(res)
 		select {
 		case resultsCh <- res:
@@ -906,10 +909,8 @@ func (s *Scanner) probeUDP(ctx context.Context, input, host, ip string, port int
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	maxAttempts := s.cfg.RetryPerPort + 1
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		select {
-		case <-ctx.Done():
-			return &Result{Target: input, IP: ip, Port: port, Transport: "udp", State: StateError, Error: ctx.Err().Error(), Attempts: attempt - 1, Service: wellKnownService(port)}
-		default:
+		if ctx.Err() != nil {
+			return nil
 		}
 		timeout := s.cfg.Timeout
 		if attempt > 1 {
@@ -918,12 +919,18 @@ func (s *Scanner) probeUDP(ctx context.Context, input, host, ip string, port int
 		t0 := time.Now()
 		conn, err := dialUDPWithCtx(ctx, addr, timeout)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			if shouldRetry(err) && attempt < maxAttempts {
 				continue
 			}
 			return &Result{Target: input, IP: ip, Port: port, Transport: "udp", State: classifyTCPError(err), Error: cleanError(err.Error()), Attempts: attempt, LatencyMS: time.Since(t0).Milliseconds(), Service: wellKnownService(port), Confidence: 0.1}
 		}
 		buf, readErr, err := s.exchangeUDP(ctx, conn, port, timeout)
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
 			if attempt < maxAttempts && shouldRetry(err) {
 				continue

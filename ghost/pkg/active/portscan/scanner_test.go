@@ -462,7 +462,7 @@ func TestCancelEstablishedTCPBannerRead(t *testing.T) {
 	}
 }
 
-func TestCancelEstablishedUDPRead(t *testing.T) {
+func TestPortscanCancelEstablishedUDPRead(t *testing.T) {
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -472,8 +472,9 @@ func TestCancelEstablishedUDPRead(t *testing.T) {
 	defer cancel()
 	scanner := New(Config{Protocol: "udp", Ports: []int{conn.LocalAddr().(*net.UDPAddr).Port}, Timeout: 30 * time.Second})
 	done := make(chan *ScanReport, 1)
+	progress := make(chan ProgressEvent, 1)
 	go func() {
-		report, _ := scanner.RunReport(ctx, []string{"127.0.0.1"}, nil)
+		report, _ := scanner.RunReport(ctx, []string{"127.0.0.1"}, func(ev ProgressEvent) { progress <- ev })
 		done <- report
 	}()
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -487,6 +488,9 @@ func TestCancelEstablishedUDPRead(t *testing.T) {
 	case report := <-done:
 		if report == nil || !report.Canceled {
 			t.Fatalf("expected canceled report, got %+v", report)
+		}
+		if report.Stats.Total != 1 || report.Stats.Canceled != 1 || report.Stats.Completed != 0 || report.Stats.Filtered != 0 || len(report.Results) != 0 || len(progress) != 0 {
+			t.Fatalf("canceled UDP probe appeared as a completed result: stats=%+v results=%+v", report.Stats, report.Results)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel did not interrupt the UDP read")
