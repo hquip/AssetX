@@ -17,11 +17,12 @@ func TestScanConfigDefaults(t *testing.T) {
 		cfg  Config
 		want Config
 	}{
-		{"zero value", Config{}, Config{Concurrency: 500, PerHostConcurrency: 200, MinConcurrency: 200, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
-		{"low concurrency", Config{Concurrency: 4}, Config{Concurrency: 4, PerHostConcurrency: 200, MinConcurrency: 4, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+		{"zero value", Config{}, Config{Concurrency: 500, PerHostConcurrency: 200, MinConcurrency: 50, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+		{"low concurrency", Config{Concurrency: 3}, Config{Concurrency: 3, PerHostConcurrency: 200, MinConcurrency: 1, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+		{"concurrency below per-host limit", Config{Concurrency: 100}, Config{Concurrency: 100, PerHostConcurrency: 200, MinConcurrency: 25, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
 		{"low per-host limit", Config{PerHostConcurrency: 5}, Config{Concurrency: 500, PerHostConcurrency: 5, MinConcurrency: 50, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
 		{"explicit overrides", Config{Concurrency: 80, PerHostConcurrency: 6, MinConcurrency: 1, Timeout: time.Second, RetryTimeout: 3 * time.Second, RetryPerPort: 2}, Config{Concurrency: 80, PerHostConcurrency: 6, MinConcurrency: 1, Timeout: time.Second, RetryTimeout: 3 * time.Second, RetryPerPort: 2}},
-		{"negative retry count", Config{RetryPerPort: -1}, Config{Concurrency: 500, PerHostConcurrency: 200, MinConcurrency: 200, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+		{"negative retry count", Config{RetryPerPort: -1}, Config{Concurrency: 500, PerHostConcurrency: 200, MinConcurrency: 50, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, want := tc.cfg, tc.want

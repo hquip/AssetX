@@ -134,7 +134,7 @@ func (c *Config) Normalize() {
 		c.PerHostConcurrency = DefaultPerHostConcurrency
 	}
 	if c.MinConcurrency <= 0 {
-		c.MinConcurrency = min(c.Concurrency, max(c.PerHostConcurrency, 50))
+		c.MinConcurrency = min(50, max(1, c.Concurrency/4))
 	}
 	if c.MinConcurrency > c.MaxConcurrency {
 		c.MinConcurrency = c.MaxConcurrency
