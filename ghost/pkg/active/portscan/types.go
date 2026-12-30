@@ -8,8 +8,7 @@
 //   - Per-host concurrency cap: each target IP/host is limited to a maximum of
 //     N simultaneous open connections to avoid tripping SYN-flood mitigations
 //     that would otherwise cause every subsequent port to RST.
-//   - The first attempt waits up to 500ms by default. Retries are opt-in and
-//     use a longer timeout (1s by default).
+//   - The first attempt and any retry each wait up to 1.5s by default.
 //   - Banner grab: optional. When enabled, the scanner reads up to 256 bytes
 //     for a brief window after connect; many services (SSH, FTP, SMTP, MySQL,
 //     Redis MOTD-on-AUTH) volunteer a banner immediately, others stay silent.
@@ -24,9 +23,10 @@ import (
 
 const (
 	DefaultConcurrency        = 500
-	DefaultPerHostConcurrency = 200
-	DefaultTimeout            = 500 * time.Millisecond
-	DefaultRetryTimeout       = time.Second
+	DefaultPerHostConcurrency = 100
+	DefaultTimeout            = 1500 * time.Millisecond
+	DefaultRetryTimeout       = 1500 * time.Millisecond
+	DefaultRetryPerPort       = 1
 )
 
 // Config tunes a port-scan run. The zero value gets sane defaults via Normalize.
@@ -67,13 +67,14 @@ type Config struct {
 	MaxConcurrency      int  `json:"max_concurrency" yaml:"max_concurrency"`
 	// PerHostConcurrency caps simultaneous connections to a single target.
 	// Critical for avoiding RST cascades from SYN-flood mitigations.
-	// Defaults to 200.
+	// Defaults to 100.
 	PerHostConcurrency int `json:"per_host_concurrency" yaml:"per_host_concurrency"`
-	// Timeout is the first-attempt connection timeout. Defaults to 500ms.
+	// Timeout is the first-attempt connection timeout. Defaults to 1.5s.
 	Timeout time.Duration `json:"timeout" yaml:"timeout"`
-	// RetryTimeout is the timeout used for retry attempts. Defaults to 1s.
+	// RetryTimeout is the timeout used for retry attempts. Defaults to 1.5s.
 	RetryTimeout time.Duration `json:"retry_timeout" yaml:"retry_timeout"`
-	// RetryPerPort is the number of retries on transient errors. Defaults to 0.
+	// RetryPerPort is the number of retries on transient errors. Zero disables
+	// retries; CLI and HTTP callers use DefaultRetryPerPort when unspecified.
 	RetryPerPort int `json:"retry_per_port" yaml:"retry_per_port"`
 	// GrabBanner enables banner grabbing on open ports. Defaults to true.
 	GrabBanner bool `json:"grab_banner" yaml:"grab_banner"`
