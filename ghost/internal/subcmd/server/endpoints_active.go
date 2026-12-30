@@ -368,7 +368,22 @@ func (s *server) runPortscanJob(job *portscanJob, scanner *portscan.Scanner, tar
 	job.run(ctx, scanner, targets, persist)
 }
 
+// portscanRunGate serializes async portscan executions (including checkpoint-resumed
+// jobs after a server restart) so concurrent full-port scans cannot saturate the
+// host's outbound egress and drop each other's SYN/TCP verification probes.
+var portscanRunGate = make(chan struct{}, 1)
+
 func (job *portscanJob) run(ctx context.Context, scanner *portscan.Scanner, targets []string, persist func(standalonePortscanCheckpoint, string, string)) {
+	select {
+	case portscanRunGate <- struct{}{}:
+		defer func() { <-portscanRunGate }()
+	case <-ctx.Done():
+		if persist != nil {
+			persist(job.checkpoint(), "canceled", "")
+		}
+		job.finish(nil, "canceled", "")
+		return
+	}
 	var checkpoint, flushed chan struct{}
 	if persist != nil {
 		checkpoint = make(chan struct{}, 1)
