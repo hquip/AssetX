@@ -244,7 +244,7 @@ func (s *Scanner) runSYNConfirmReport(
 	started time.Time,
 	startedAt time.Time,
 	synRes synDiscoveryResult,
-	preConfirmed map[ipPort][]*Result,
+	preConfirmed map[string]*Result,
 	progress ReportProgressFunc,
 ) (*ScanReport, error) {
 	report := &ScanReport{
@@ -256,15 +256,13 @@ func (s *Scanner) runSYNConfirmReport(
 	for _, result := range s.cfg.ResumeResults {
 		incrementStats(&report.Stats, result)
 	}
-	for _, list := range preConfirmed {
-		for _, r := range list {
-			if r == nil {
-				continue
-			}
-			report.Results = append(report.Results, r)
-			report.Stats.Completed++
-			incrementStats(&report.Stats, r)
+	for _, r := range preConfirmed {
+		if r == nil {
+			continue
 		}
+		report.Results = append(report.Results, r)
+		report.Stats.Completed++
+		incrementStats(&report.Stats, r)
 	}
 
 	var confirmJobs []scanJob
@@ -290,10 +288,11 @@ func (s *Scanner) runSYNConfirmReport(
 						address:   h,
 					}
 					if proto == "tcp" {
-						key := ipPort{ip: h.ip, port: p}
-						if _, already := preConfirmed[key]; already {
+						streamKey := t.input + "|" + h.ip + "|" + strconv.Itoa(p)
+						if _, already := preConfirmed[streamKey]; already {
 							continue
 						}
+						key := ipPort{ip: h.ip, port: p}
 						if _, found := synRes.open[key]; found {
 							// Phase 1: immediately confirm SYN-discovered open ports.
 							confirmJobs = append(confirmJobs, job)

@@ -119,7 +119,7 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 	fallbackReason := ""
 	var synDiscovered *synDiscoveryResult
 
-	var preConfirmed map[ipPort][]*Result
+	var preConfirmed map[string]*Result
 	attemptSYN, reason := s.shouldAttemptSYN(protocols)
 	if !attemptSYN {
 		fallbackReason = reason
@@ -135,7 +135,7 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 			portWanted[p] = struct{}{}
 		}
 		var streamMu sync.Mutex
-		preConfirmed = make(map[ipPort][]*Result)
+		preConfirmed = make(map[string]*Result)
 		streamStats := ScanStats{Total: total + skipped, Skipped: skipped}
 		for _, result := range s.cfg.ResumeResults {
 			incrementStats(&streamStats, result)
@@ -154,7 +154,6 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 					if ctx.Err() != nil {
 						return
 					}
-					var confirmed []*Result
 					for _, h := range hostsByIP[item.ip] {
 						if _, done := h.resume[scanPort{port: item.port, transport: "tcp"}]; done {
 							continue
@@ -170,8 +169,13 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 								// preConfirmed so runSYNConfirmReport retries it cleanly.
 								continue
 							}
-							confirmed = append(confirmed, res)
+							streamKey := t.input + "|" + h.ip + "|" + strconv.Itoa(item.port)
 							streamMu.Lock()
+							if _, dup := preConfirmed[streamKey]; dup {
+								streamMu.Unlock()
+								continue
+							}
+							preConfirmed[streamKey] = res
 							streamStats.Completed++
 							incrementStats(&streamStats, res)
 							evStats := streamStats
@@ -185,11 +189,6 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 							}
 							streamMu.Unlock()
 						}
-					}
-					if len(confirmed) > 0 {
-						streamMu.Lock()
-						preConfirmed[item] = append(preConfirmed[item], confirmed...)
-						streamMu.Unlock()
 					}
 				}
 			}()
