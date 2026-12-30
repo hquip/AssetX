@@ -1,0 +1,8 @@
+[Unit]
+Description=AssetX SQLite online backup
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/assetx/deploy/backup.sh

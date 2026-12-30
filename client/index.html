@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>X · 通用资产测绘平台</title>
+    <link rel="icon" type="image/svg+xml" href="/brand-radar.svg" />
+    <!-- 字体自托管在部署目录的 /fonts/ 下(见 fonts/fonts.css 头部注释)。原先直接引
+         fonts.googleapis.com，那是渲染阻塞的 <link rel=stylesheet>，国内直连不通 ——
+         日志里 HTML 3ms 就返回、浏览器却空等 6~7 秒才发下一个请求，整页白屏且后端零请求。
+         换成同域后这段等待消失，外观不变(中文本来就没加载成功过，一直在回落 system-ui)。
+         woff2 与 fonts.css 只存在于部署目录，不进仓库也不进构建产物；发版只覆盖
+         assets/ 与 index.html，别删 /fonts/。dev 模式下这个链接会 404，字体回落系统字体，不影响调试。 -->
+    <link rel="stylesheet" href="/fonts/fonts.css" />
+  </head>
+  <body class="bg-paper text-slate-800 antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

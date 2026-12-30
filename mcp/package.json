@@ -1,0 +1,19 @@
+{
+  "name": "assetx-mcp",
+  "version": "1.1.0",
+  "description": "AssetX (X 测绘系统) 只读 MCP server",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^4.5.4"
+  },
+  "bin": {
+    "assetx-mcp": "index.js"
+  }
+}

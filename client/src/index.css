@@ -1,0 +1,36 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+* { scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px; }
+
+.no-scrollbar { scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+
+body {
+  min-height: 100vh;
+  background: #f8f9fb;
+}
+
+button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
+:focus-visible { outline: 2px solid #7ca2d1; outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }
+}
+
+input, select, textarea, button { font: inherit; }
+
+.risk-critical { color: #be123c; background: #ffe4e6; }
+.risk-high { color: #c2410c; background: #ffedd5; }
+.risk-medium { color: #a16207; background: #fef9c3; }
+.risk-low { color: #047857; background: #d1fae5; }
+.risk-info { color: #475569; background: #f1f5f9; }
+
+table { border-collapse: collapse; }
+thead th { white-space: nowrap; }

@@ -1,0 +1,13 @@
+*
+!server/
+server/*
+!server/package.json
+!server/pnpm-lock.yaml
+!server/src/
+!server/src/**
+server/src/**/*.test.ts
+!server/resources/
+!server/resources/**
+!deploy/
+deploy/*
+!deploy/Dockerfile

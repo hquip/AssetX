@@ -1,0 +1,6 @@
+node_modules
+.watermark.json
+*.watermark.json
+*.dead-letter.ndjson
+*.corrupt*.bak
+*.tmp
