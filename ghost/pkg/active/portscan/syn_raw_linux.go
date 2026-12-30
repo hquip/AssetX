@@ -23,15 +23,21 @@ func runRawSYNScan(ctx context.Context, ips []string, ports []int, initialRate i
 		closed:     make(map[ipPort]struct{}),
 		unverified: make(map[ipPort]struct{}),
 	}
-	for _, ipStr := range ips {
+	// Validate all targets are IPv4 before emitting any streamed open callbacks,
+	// so a later IPv6 target cannot trigger TCP fallback after partial streaming.
+	dstIPs := make([]net.IP, len(ips))
+	for i, ipStr := range ips {
+		dstIP := net.ParseIP(ipStr).To4()
+		if dstIP == nil {
+			return synDiscoveryResult{}, fmt.Errorf("raw SYN scan only supports IPv4 (got %q)", ipStr)
+		}
+		dstIPs[i] = dstIP
+	}
+	for i, ipStr := range ips {
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		dstIP := net.ParseIP(ipStr).To4()
-		if dstIP == nil {
-			// IPv6 raw SYN not yet implemented; skip so caller can handle or fall back.
-			return synDiscoveryResult{}, fmt.Errorf("raw SYN scan only supports IPv4 (got %q)", ipStr)
-		}
+		dstIP := dstIPs[i]
 		var hostOnOpen func(int)
 		if onOpen != nil {
 			ip := ipStr

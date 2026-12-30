@@ -164,7 +164,10 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 								continue
 							}
 							res := s.probeTCP(ctx, t.input, t.host, h.ip, item.port)
-							if res == nil || (ctx.Err() != nil && res.State != StateOpen) {
+							if res == nil || res.State != StateOpen {
+								// Only stream confirmed-open results; if an early TCP confirm
+								// timed out while SYN traffic was active, leave it out of
+								// preConfirmed so runSYNConfirmReport retries it cleanly.
 								continue
 							}
 							confirmed = append(confirmed, res)
@@ -172,7 +175,6 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 							streamStats.Completed++
 							incrementStats(&streamStats, res)
 							evStats := streamStats
-							streamMu.Unlock()
 							if progress != nil {
 								progress(ProgressEvent{
 									Done:   evStats.Completed + evStats.Skipped,
@@ -181,6 +183,7 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 									Stats:  evStats,
 								})
 							}
+							streamMu.Unlock()
 						}
 					}
 					if len(confirmed) > 0 {
