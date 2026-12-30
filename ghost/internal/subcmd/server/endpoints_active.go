@@ -241,6 +241,8 @@ type portscanReq struct {
 	IncludeNonOpen      bool     `json:"include_non_open"`
 	UDPReadMaxBytes     int      `json:"udp_read_max_bytes"`
 	SkipResolve         bool     `json:"skip_resolve"`
+	ScanType            string   `json:"scan_type"`
+	SynRate             int      `json:"syn_rate"`
 	HardTimeoutSec      int      `json:"hard_timeout_sec"`
 	Async               bool     `json:"async"`
 }
@@ -551,6 +553,8 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		IncludeNonOpen:      req.IncludeNonOpen,
 		UDPReadMaxBytes:     req.UDPReadMaxBytes,
 		SkipResolve:         req.SkipResolve,
+		ScanType:            req.ScanType,
+		SynRate:             req.SynRate,
 	}
 	return targets, cfg, nil
 }

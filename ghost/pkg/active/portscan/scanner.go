@@ -113,6 +113,45 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 		}
 		return nil, errors.New("portscan: all targets or ports excluded")
 	}
+	started := time.Now().UTC()
+	startedAt := time.Now()
+	scanTypeUsed := ScanTypeConnect
+	fallbackReason := ""
+	var synDiscovered map[ipPort]struct{}
+
+	attemptSYN, reason := s.shouldAttemptSYN(protocols)
+	if !attemptSYN {
+		fallbackReason = reason
+	} else {
+		discovered, synErr := s.runSYNDiscovery(ctx, hosts, ports)
+		if synErr != nil {
+			if ctx.Err() != nil {
+				report := &ScanReport{
+					StartedAt:  started,
+					FinishedAt: time.Now().UTC(),
+					Canceled:   true,
+					ScanType:   ScanTypeSYN,
+					Results:    append([]*Result(nil), s.cfg.ResumeResults...),
+					Stats:      ScanStats{Total: total + skipped, Skipped: skipped, Canceled: total},
+				}
+				for _, result := range s.cfg.ResumeResults {
+					incrementStats(&report.Stats, result)
+				}
+				report.DurationMS = report.FinishedAt.Sub(report.StartedAt).Milliseconds()
+				report.Hosts = mergeHostSummaries(report.Results)
+				return report, nil
+			}
+			fallbackReason = synErr.Error()
+		} else {
+			scanTypeUsed = ScanTypeSYN
+			synDiscovered = discovered
+		}
+	}
+
+	if synDiscovered != nil {
+		return s.runSYNConfirmReport(ctx, hosts, ports, protocols, total, skipped, started, startedAt, synDiscovered, progress)
+	}
+
 	resultsCh := make(chan *Result, 64)
 	adaptive := newAdaptiveGate(s.cfg)
 
@@ -184,12 +223,16 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 		close(resultsCh)
 	}()
 
-	started := time.Now().UTC()
-	report := &ScanReport{StartedAt: started, Results: append([]*Result(nil), s.cfg.ResumeResults...), Stats: ScanStats{Total: total + skipped, Skipped: skipped}}
+	report := &ScanReport{
+		StartedAt:      started,
+		Results:        append([]*Result(nil), s.cfg.ResumeResults...),
+		Stats:          ScanStats{Total: total + skipped, Skipped: skipped},
+		ScanType:       scanTypeUsed,
+		FallbackReason: fallbackReason,
+	}
 	for _, result := range s.cfg.ResumeResults {
 		incrementStats(&report.Stats, result)
 	}
-	startedAt := time.Now()
 	for r := range resultsCh {
 		if r == nil {
 			continue

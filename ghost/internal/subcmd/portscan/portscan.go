@@ -44,6 +44,9 @@ type flags struct {
 	osFingerprint      bool
 	includeNonOpen     bool
 	skipResolve        bool
+	scanType           string
+	synRate            int
+	naabuPath          string
 	outputPath         string
 	format             string
 	verbose            bool
@@ -100,6 +103,9 @@ func New() *cobra.Command {
 	cmd.Flags().BoolVar(&f.osFingerprint, "os-fingerprint", false, "根据服务指纹推断 OS 线索")
 	cmd.Flags().BoolVar(&f.includeNonOpen, "include-non-open", false, "JSONL 中包含关闭、过滤、超时和重置状态")
 	cmd.Flags().BoolVar(&f.skipResolve, "skip-resolve", false, "跳过 DNS 解析（输入已是 IP）")
+	cmd.Flags().StringVar(&f.scanType, "scan-type", portscan.ScanTypeAuto, "TCP 扫描引擎：auto（有权限时用 Naabu SYN，否则回退 connect）|syn|connect")
+	cmd.Flags().IntVar(&f.synRate, "syn-rate", portscan.DefaultSynRate, "Naabu SYN 扫描发包速率（包/秒）")
+	cmd.Flags().StringVar(&f.naabuPath, "naabu-path", portscan.DefaultNaabuPath, "naabu 可执行文件路径")
 	cmd.Flags().StringVarP(&f.outputPath, "output", "o", "", "输出文件（默认 stdout）")
 	cmd.Flags().StringVar(&f.format, "format", "jsonl", "输出格式：jsonl|plain|asset-json|asset-text|asset-yaml")
 	cmd.Flags().BoolVarP(&f.verbose, "verbose", "v", false, "stderr 显示每条命中")
@@ -135,6 +141,9 @@ func (f *flags) run(cmd *cobra.Command, args []string) error {
 		OSFingerprint:       f.osFingerprint,
 		IncludeNonOpen:      f.includeNonOpen,
 		SkipResolve:         f.skipResolve,
+		ScanType:            f.scanType,
+		SynRate:             f.synRate,
+		NaabuPath:           f.naabuPath,
 	}
 	scanner := portscan.New(cfg)
 

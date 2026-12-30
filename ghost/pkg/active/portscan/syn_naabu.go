@@ -1,0 +1,404 @@
+package portscan
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type ipPort struct {
+	ip   string
+	port int
+}
+
+// Package-level hooks for unit testing.
+var (
+	hasRawSocketPrivilegeFunc = defaultHasRawSocketPrivilege
+	synRunnerFunc             = runRawSYNScan
+)
+
+// defaultHasRawSocketPrivilege reports whether the current process can open
+// raw sockets for SYN scanning (root or CAP_NET_RAW on Linux).
+func defaultHasRawSocketPrivilege() bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	if os.Geteuid() == 0 {
+		return true
+	}
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	const capNetRawBit = 13 // CAP_NET_RAW
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "CapEff:") {
+			continue
+		}
+		hexVal := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+		mask, err := strconv.ParseUint(hexVal, 16, 64)
+		if err != nil {
+			return false
+		}
+		return (mask & (1 << capNetRawBit)) != 0
+	}
+	return false
+}
+
+func hasTCPProtocol(protocols []string) bool {
+	for _, p := range protocols {
+		if p == "tcp" {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldAttemptSYN decides whether to use Naabu SYN discovery for TCP ports.
+// When it returns false with a non-empty reason, the caller falls back to TCP
+// connect scanning and records the reason on ScanReport.FallbackReason.
+func (s *Scanner) shouldAttemptSYN(protocols []string) (bool, string) {
+	if !hasTCPProtocol(protocols) {
+		return false, ""
+	}
+	if s.cfg.ScanType == ScanTypeConnect {
+		return false, ""
+	}
+	if !hasRawSocketPrivilegeFunc() {
+		return false, "no raw-socket privileges (need root or CAP_NET_RAW); fell back to TCP connect"
+	}
+	return true, ""
+}
+
+// compactPortSpec formats a list of ports into a compact range specification
+// accepted by naabu -p (e.g. "22,80,443,8000-8100" or "1-65535").
+func compactPortSpec(ports []int) string {
+	if len(ports) == 0 {
+		return ""
+	}
+	sorted := make([]int, len(ports))
+	copy(sorted, ports)
+	sort.Ints(sorted)
+
+	var parts []string
+	start := sorted[0]
+	prev := sorted[0]
+	for _, p := range sorted[1:] {
+		if p == prev {
+			continue
+		}
+		if p == prev+1 {
+			prev = p
+			continue
+		}
+		parts = append(parts, formatPortSpan(start, prev))
+		start = p
+		prev = p
+	}
+	parts = append(parts, formatPortSpan(start, prev))
+	return strings.Join(parts, ",")
+}
+
+func formatPortSpan(start, end int) string {
+	if start == end {
+		return strconv.Itoa(start)
+	}
+	return strconv.Itoa(start) + "-" + strconv.Itoa(end)
+}
+
+func (s *Scanner) runSYNDiscovery(ctx context.Context, hosts []*scanHost, ports []int) (map[ipPort]struct{}, error) {
+	ipSet := make(map[string]struct{}, len(hosts))
+	ips := make([]string, 0, len(hosts))
+	portSet := make(map[int]struct{}, len(ports))
+	allPorts := make([]int, 0, len(ports))
+	for _, p := range ports {
+		if _, ok := portSet[p]; !ok {
+			portSet[p] = struct{}{}
+			allPorts = append(allPorts, p)
+		}
+	}
+	for _, h := range hosts {
+		if _, ok := ipSet[h.ip]; !ok {
+			ipSet[h.ip] = struct{}{}
+			ips = append(ips, h.ip)
+		}
+		for _, t := range h.targets {
+			if t.extraPort > 0 {
+				if _, ok := portSet[t.extraPort]; !ok {
+					portSet[t.extraPort] = struct{}{}
+					allPorts = append(allPorts, t.extraPort)
+				}
+			}
+		}
+	}
+	return synRunnerFunc(ctx, ips, allPorts, s.cfg.SynRate)
+}
+
+type naabuJSONLine struct {
+	Host string `json:"host"`
+	IP   string `json:"ip"`
+	Port int    `json:"port"`
+}
+
+func runNaabuBinary(ctx context.Context, naabuPath string, ips []string, portSpec string, rate int, retries int) (map[ipPort]struct{}, error) {
+	tmpFile, err := os.CreateTemp("", "ghost-naabu-targets-*.txt")
+	if err != nil {
+		return nil, fmt.Errorf("create naabu targets file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	for _, ip := range ips {
+		if _, err := fmt.Fprintln(tmpFile, ip); err != nil {
+			tmpFile.Close()
+			return nil, fmt.Errorf("write naabu targets file: %w", err)
+		}
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, fmt.Errorf("close naabu targets file: %w", err)
+	}
+
+	args := []string{
+		"-s", "s",
+		"-json",
+		"-silent",
+		"-no-color",
+		"-l", tmpPath,
+		"-p", portSpec,
+	}
+	if rate > 0 {
+		args = append(args, "-rate", strconv.Itoa(rate))
+	}
+	if retries > 0 {
+		args = append(args, "-retries", strconv.Itoa(retries))
+	}
+
+	cmd := exec.CommandContext(ctx, naabuPath, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		errMsg := strings.TrimSpace(stderr.String())
+		if len(errMsg) > 200 {
+			errMsg = errMsg[:200]
+		}
+		if errMsg != "" {
+			return nil, fmt.Errorf("naabu syn scan failed: %w (%s)", err, errMsg)
+		}
+		return nil, fmt.Errorf("naabu syn scan failed: %w", err)
+	}
+
+	discovered := make(map[ipPort]struct{})
+	scanner := bufio.NewScanner(&stdout)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec naabuJSONLine
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		ip := strings.TrimSpace(rec.IP)
+		if ip == "" {
+			ip = strings.TrimSpace(rec.Host)
+		}
+		if ip == "" || rec.Port <= 0 || rec.Port > 65535 {
+			continue
+		}
+		discovered[ipPort{ip: ip, port: rec.Port}] = struct{}{}
+	}
+	return discovered, nil
+}
+
+func (s *Scanner) runSYNConfirmReport(
+	ctx context.Context,
+	hosts []*scanHost,
+	ports []int,
+	protocols []string,
+	total, skipped int,
+	started time.Time,
+	startedAt time.Time,
+	synDiscovered map[ipPort]struct{},
+	progress ReportProgressFunc,
+) (*ScanReport, error) {
+	report := &ScanReport{
+		StartedAt: started,
+		Results:   append([]*Result(nil), s.cfg.ResumeResults...),
+		Stats:     ScanStats{Total: total + skipped, Skipped: skipped},
+		ScanType:  ScanTypeSYN,
+	}
+	for _, result := range s.cfg.ResumeResults {
+		incrementStats(&report.Stats, result)
+	}
+
+	var confirmJobs []scanJob
+	synClosedCount := 0
+	for _, h := range hosts {
+		for _, t := range h.targets {
+			targetPorts := ports
+			if t.extraPort > 0 {
+				targetPorts = append(append([]int(nil), ports...), t.extraPort)
+			}
+			for _, proto := range protocols {
+				for _, p := range targetPorts {
+					if _, done := h.resume[scanPort{port: p, transport: proto}]; done {
+						continue
+					}
+					if proto == "tcp" {
+						if _, found := synDiscovered[ipPort{ip: h.ip, port: p}]; !found {
+							synClosedCount++
+							if s.cfg.IncludeNonOpen {
+								report.Results = append(report.Results, &Result{
+									Target:    t.input,
+									IP:        h.ip,
+									Port:      p,
+									Transport: "tcp",
+									State:     StateClosed,
+								})
+							}
+							continue
+						}
+					}
+					confirmJobs = append(confirmJobs, scanJob{
+						input:     t.input,
+						host:      t.host,
+						ip:        h.ip,
+						port:      p,
+						transport: proto,
+						address:   h,
+					})
+				}
+			}
+		}
+	}
+
+	report.Stats.Completed += synClosedCount
+	report.Stats.Closed += synClosedCount
+
+	if len(confirmJobs) > 0 {
+		resultsCh := make(chan *Result, 64)
+		workerCount := s.cfg.MaxConcurrency
+		if workerCount > len(confirmJobs) {
+			workerCount = len(confirmJobs)
+		}
+		if workerCount < 1 {
+			workerCount = 1
+		}
+		jobCh := make(chan scanJob, len(confirmJobs))
+		for _, j := range confirmJobs {
+			jobCh <- j
+		}
+		close(jobCh)
+
+		var wg sync.WaitGroup
+		for i := 0; i < workerCount; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobCh {
+					if ctx.Err() != nil {
+						return
+					}
+					var res *Result
+					if j.transport == "udp" {
+						res = s.probeUDP(ctx, j.input, j.host, j.ip, j.port)
+					} else {
+						res = s.probeTCP(ctx, j.input, j.host, j.ip, j.port)
+					}
+					if res == nil || (ctx.Err() != nil && res.State != StateOpen) {
+						return
+					}
+					if res.State == StateOpen {
+						resultsCh <- res
+						continue
+					}
+					select {
+					case resultsCh <- res:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+		}
+		go func() {
+			wg.Wait()
+			close(resultsCh)
+		}()
+
+		for r := range resultsCh {
+			if r == nil {
+				continue
+			}
+			report.Results = append(report.Results, r)
+			report.Stats.Completed++
+			incrementStats(&report.Stats, r)
+			elapsed := time.Since(startedAt).Seconds()
+			if elapsed > 0 {
+				report.Stats.AverageRate = float64(report.Stats.Completed) / elapsed
+			}
+			if progress != nil {
+				progress(ProgressEvent{
+					Done:   report.Stats.Completed + report.Stats.Skipped,
+					Total:  report.Stats.Total,
+					Result: r,
+					Stats:  report.Stats,
+					Rate:   report.Stats.AverageRate,
+				})
+			}
+		}
+	}
+
+	if elapsed := time.Since(startedAt).Seconds(); elapsed > 0 {
+		report.Stats.AverageRate = float64(report.Stats.Completed) / elapsed
+	}
+	if progress != nil && synClosedCount > 0 && len(confirmJobs) == 0 {
+		progress(ProgressEvent{
+			Done:  report.Stats.Completed + report.Stats.Skipped,
+			Total: report.Stats.Total,
+			Stats: report.Stats,
+			Rate:  report.Stats.AverageRate,
+		})
+	}
+
+	sort.Slice(report.Results, func(i, j int) bool {
+		if report.Results[i].Target != report.Results[j].Target {
+			return report.Results[i].Target < report.Results[j].Target
+		}
+		if report.Results[i].IP != report.Results[j].IP {
+			return report.Results[i].IP < report.Results[j].IP
+		}
+		if report.Results[i].Port != report.Results[j].Port {
+			return report.Results[i].Port < report.Results[j].Port
+		}
+		return report.Results[i].Transport < report.Results[j].Transport
+	})
+	report.Hosts = mergeHostSummaries(report.Results)
+	report.FinishedAt = time.Now().UTC()
+	report.DurationMS = report.FinishedAt.Sub(report.StartedAt).Milliseconds()
+	report.Canceled = ctx.Err() != nil
+	if report.Canceled {
+		report.Stats.Canceled = report.Stats.Total - report.Stats.Completed - report.Stats.Skipped
+		if report.Stats.Canceled < 0 {
+			report.Stats.Canceled = 0
+		}
+	}
+	return report, nil
+}

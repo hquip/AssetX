@@ -27,6 +27,12 @@ const (
 	DefaultTimeout            = 1500 * time.Millisecond
 	DefaultRetryTimeout       = 1500 * time.Millisecond
 	DefaultRetryPerPort       = 1
+	DefaultSynRate            = 300
+	DefaultNaabuPath          = "naabu"
+
+	ScanTypeAuto    = "auto"
+	ScanTypeSYN     = "syn"
+	ScanTypeConnect = "connect"
 )
 
 // Config tunes a port-scan run. The zero value gets sane defaults via Normalize.
@@ -112,6 +118,16 @@ type Config struct {
 	// SkipResolve disables DNS resolution; useful when caller already
 	// resolved targets to IP literals. Defaults to false.
 	SkipResolve bool `json:"skip_resolve" yaml:"skip_resolve"`
+	// ScanType selects the TCP discovery engine: "auto" (default, SYN via
+	// naabu when raw-socket privileges and binary are available, otherwise
+	// TCP connect), "syn" (prefer SYN with fallback), or "connect" (always
+	// use portable TCP connect).
+	ScanType string `json:"scan_type" yaml:"scan_type"`
+	// SynRate caps packets per second passed to naabu (-rate). Defaults to
+	// DefaultSynRate (1000).
+	SynRate int `json:"syn_rate" yaml:"syn_rate"`
+	// NaabuPath overrides the naabu executable path (default "naabu").
+	NaabuPath string `json:"naabu_path" yaml:"naabu_path"`
 }
 
 // Normalize fills in defaults for unset fields.
@@ -170,6 +186,16 @@ func (c *Config) Normalize() {
 	if c.PortPreset == "" && len(c.Ports) == 0 && c.PortRange == "" {
 		c.PortPreset = "top100"
 	}
+	c.ScanType = strings.ToLower(strings.TrimSpace(c.ScanType))
+	if c.ScanType == "" {
+		c.ScanType = ScanTypeAuto
+	}
+	if c.SynRate <= 0 {
+		c.SynRate = DefaultSynRate
+	}
+	if strings.TrimSpace(c.NaabuPath) == "" {
+		c.NaabuPath = DefaultNaabuPath
+	}
 }
 
 // Port states are intentionally explicit so a report can distinguish a
@@ -214,13 +240,15 @@ type HostSummary struct {
 // ScanReport is the resumable/reporting form of a scan. Results contains one
 // record for every completed attempt, including closed and timed-out ports.
 type ScanReport struct {
-	Results    []*Result     `json:"results"`
-	Hosts      []HostSummary `json:"hosts"`
-	Stats      ScanStats     `json:"stats"`
-	StartedAt  time.Time     `json:"started_at"`
-	FinishedAt time.Time     `json:"finished_at"`
-	DurationMS int64         `json:"duration_ms"`
-	Canceled   bool          `json:"canceled"`
+	Results        []*Result     `json:"results"`
+	Hosts          []HostSummary `json:"hosts"`
+	Stats          ScanStats     `json:"stats"`
+	StartedAt      time.Time     `json:"started_at"`
+	FinishedAt     time.Time     `json:"finished_at"`
+	DurationMS     int64         `json:"duration_ms"`
+	Canceled       bool          `json:"canceled"`
+	ScanType       string        `json:"scan_type,omitempty"`
+	FallbackReason string        `json:"fallback_reason,omitempty"`
 }
 
 // ProgressEvent is emitted by RunReport after each completed attempt.
