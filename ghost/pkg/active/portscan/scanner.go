@@ -674,7 +674,7 @@ func (g *adaptiveGate) feedback(result *Result) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.sampleN++
-	if result.State == StateTimeout || result.State == StateFiltered || result.State == StateReset || result.State == StateError {
+	if result.State == StateError {
 		g.sampleBad++
 	}
 	if g.sampleN < 16 {

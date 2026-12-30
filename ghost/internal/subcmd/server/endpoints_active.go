@@ -516,6 +516,12 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 			return nil, portscan.Config{}, fmt.Errorf("invalid exclude_port_range: %w", err)
 		}
 	}
+	probeTimeout := func(ms int) time.Duration {
+		if ms <= 0 {
+			return 0
+		}
+		return time.Duration(maxInt(ms, 100)) * time.Millisecond
+	}
 	cfg := portscan.Config{
 		Protocol:            req.Protocol,
 		Protocols:           req.Protocols,
@@ -531,8 +537,8 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		MinConcurrency:      req.MinConcurrency,
 		MaxConcurrency:      req.MaxConcurrency,
 		PerHostConcurrency:  req.PerHostConcurrency,
-		Timeout:             time.Duration(maxInt(req.TimeoutMs, 100)) * time.Millisecond,
-		RetryTimeout:        time.Duration(maxInt(req.RetryTimeoutMs, 100)) * time.Millisecond,
+		Timeout:             probeTimeout(req.TimeoutMs),
+		RetryTimeout:        probeTimeout(req.RetryTimeoutMs),
 		RetryPerPort:        req.RetryPerPort,
 		GrabBanner:          req.GrabBanner,
 		BannerTimeout:       time.Duration(maxInt(req.BannerTimeoutMs, 100)) * time.Millisecond,

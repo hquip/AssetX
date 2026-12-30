@@ -11,6 +11,61 @@ import (
 	"time"
 )
 
+func TestScanConfigDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want Config
+	}{
+		{"zero value", Config{}, Config{Concurrency: 500, PerHostConcurrency: 200, MinConcurrency: 200, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+		{"low concurrency", Config{Concurrency: 4}, Config{Concurrency: 4, PerHostConcurrency: 200, MinConcurrency: 4, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+		{"low per-host limit", Config{PerHostConcurrency: 5}, Config{Concurrency: 500, PerHostConcurrency: 5, MinConcurrency: 50, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+		{"explicit overrides", Config{Concurrency: 80, PerHostConcurrency: 6, MinConcurrency: 1, Timeout: time.Second, RetryTimeout: 3 * time.Second, RetryPerPort: 2}, Config{Concurrency: 80, PerHostConcurrency: 6, MinConcurrency: 1, Timeout: time.Second, RetryTimeout: 3 * time.Second, RetryPerPort: 2}},
+		{"negative retry count", Config{RetryPerPort: -1}, Config{Concurrency: 500, PerHostConcurrency: 200, MinConcurrency: 200, Timeout: 500 * time.Millisecond, RetryTimeout: time.Second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, want := tc.cfg, tc.want
+			got.Normalize()
+			if got.Concurrency != want.Concurrency || got.PerHostConcurrency != want.PerHostConcurrency ||
+				got.MinConcurrency != want.MinConcurrency || got.Timeout != want.Timeout ||
+				got.RetryTimeout != want.RetryTimeout || got.RetryPerPort != want.RetryPerPort {
+				t.Fatalf("unexpected scan defaults: %+v; want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestAdaptiveGateBackoff(t *testing.T) {
+	cfg := Config{AdaptiveConcurrency: true}
+	cfg.Normalize()
+	gate := newAdaptiveGate(cfg)
+	feedback := func(state string, n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			gate.feedback(&Result{State: state})
+		}
+	}
+	gate.feedback(nil)
+	for _, state := range []string{StateTimeout, StateFiltered, StateReset, StateOpenFiltered} {
+		feedback(state, 16*10)
+		if got := gate.current(); got != cfg.Concurrency {
+			t.Fatalf("state %s cut concurrency to %d, want %d", state, got, cfg.Concurrency)
+		}
+	}
+	feedback(StateError, 16)
+	if got := gate.current(); got != 375 {
+		t.Fatalf("transport error concurrency = %d, want 375", got)
+	}
+	feedback(StateError, 16*10)
+	if got := gate.current(); got != cfg.MinConcurrency {
+		t.Fatalf("transport error concurrency floor = %d, want %d", got, cfg.MinConcurrency)
+	}
+	feedback(StateClosed, 16)
+	if got := gate.current(); got <= cfg.MinConcurrency {
+		t.Fatalf("concurrency did not recover from %d: got %d", cfg.MinConcurrency, got)
+	}
+}
+
 // TestParseRange validates the textual port-spec parser.
 func TestParseRange(t *testing.T) {
 	cases := []struct {
