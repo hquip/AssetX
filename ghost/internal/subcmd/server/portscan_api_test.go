@@ -265,6 +265,71 @@ func TestPortscanStatusWriteDoesNotBlockProgress(t *testing.T) {
 	check(second, 2)
 }
 
+func TestPortscanPaginationOrderSurvivesCompletion(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	if err := listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	targets := []string{"http://127.0.0.1/z", "http://127.0.0.1/a"}
+	scanner := portscan.New(portscan.Config{
+		Ports: []int{listener.Addr().(*net.TCPAddr).Port}, SkipResolve: true,
+		Concurrency: 1, GrabBanner: true, BannerTimeout: 5 * time.Second,
+	})
+	job := &portscanJob{ID: "scan", Status: "running"}
+	s := &server{portscanJobs: map[string]*portscanJob{job.ID: job}}
+	go job.run(ctx, scanner, targets, nil)
+	first, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Close()
+	second, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	poll := func(offset int) (string, []*portscan.Result) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		path := fmt.Sprintf("/api/active/portscan/status?id=scan&offset=%d&limit=1", offset)
+		s.handleActivePortscanStatus(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var response struct {
+			Status  string
+			Results []*portscan.Result
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Status, response.Results
+	}
+	for {
+		status, results := poll(0)
+		if len(results) != 0 {
+			if status != "running" || results[0].Target != targets[0] {
+				t.Fatalf("unexpected running page: %s %+v", status, results[0])
+			}
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("first result never appeared")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = second.Close()
+	waitPortscanDone(t, s, job.ID)
+	if status, results := poll(1); status != "done" || len(results) != 1 || results[0].Target != targets[1] {
+		t.Fatalf("completion changed the live result order: %s %+v", status, results)
+	}
+}
+
 func TestPortscanSlowCheckpointDoesNotBlockProgress(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

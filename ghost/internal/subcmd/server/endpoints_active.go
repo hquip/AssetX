@@ -285,12 +285,11 @@ func (j *portscanJob) update(ev portscan.ProgressEvent) {
 	j.mu.Unlock()
 }
 
-func (j *portscanJob) finish(report *portscan.ScanReport, results []*portscan.Result, status, errMsg string) {
+func (j *portscanJob) finish(report *portscan.ScanReport, status, errMsg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.FinishedAt = time.Now().UTC()
 	j.Report = report
-	j.Results = results
 	j.Status = status
 	j.Error = errMsg
 }
@@ -390,10 +389,6 @@ func (job *portscanJob) run(ctx context.Context, scanner *portscan.Scanner, targ
 			lastScheduled = time.Now()
 		}
 	})
-	snapshot := job.checkpoint()
-	if report != nil {
-		snapshot.Results = filterPortscanResults(report.Results, job.IncludeNonOpen)
-	}
 	status := "done"
 	errMsg := ""
 	if runErr != nil {
@@ -404,9 +399,9 @@ func (job *portscanJob) run(ctx context.Context, scanner *portscan.Scanner, targ
 	if checkpoint != nil {
 		close(checkpoint)
 		<-flushed
-		persist(snapshot, status, errMsg)
+		persist(job.checkpoint(), status, errMsg)
 	}
-	job.finish(report, snapshot.Results, status, errMsg)
+	job.finish(report, status, errMsg)
 }
 
 func (s *server) startRecoveredPortscan(cp core.TaskCheckpoint) error {
