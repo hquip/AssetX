@@ -91,98 +91,18 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 		return nil, errors.New("portscan: no targets")
 	}
 
-	type job struct {
-		input     string // original target string
-		host      string // resolution input ("ip" or "host" without port)
-		ip        string // resolved address actually dialled
-		port      int
-		transport string
-	}
-
-	// Pre-resolve hostnames to (a) avoid DNS hammering during the scan,
-	// (b) scan every A/AAAA address instead of silently keeping only the first,
-	// and (c) populate IP fields in results. Hostnames that fail to resolve are
-	// still kept (we'll attempt the dial which will surface a clearer error).
-	resolved := make(map[string][]string, len(cleanedTargets))
-	resolvedCount := 0
-	for _, t := range cleanedTargets {
-		host, _ := splitHostExtraPort(t)
-		if _, ok := resolved[host]; ok {
-			continue
-		}
-		if cidrIPs, ok, truncated := expandCIDR(host, s.cfg.MaxIPs-resolvedCount); ok {
-			if truncated {
-				return nil, fmt.Errorf("portscan: CIDR %q exceeds max_ips=%d", host, s.cfg.MaxIPs)
-			}
-			resolved[host] = cidrIPs
-		} else if !s.cfg.SkipResolve {
-			ips, _ := netx.Resolver(ctx).LookupHost(ctx, host)
-			resolved[host] = dedupResolvedIPs(ips, host)
-		} else {
-			resolved[host] = []string{host}
-		}
-		resolvedCount += len(resolved[host])
-		if resolvedCount > s.cfg.MaxIPs {
-			return nil, fmt.Errorf("portscan: resolved address count exceeds max_ips=%d", s.cfg.MaxIPs)
-		}
-	}
-
 	protocols := s.protocols()
 	if len(protocols) == 0 {
 		return nil, errors.New("portscan: no scan protocols")
 	}
-	// Build the full job set.
-	resume := make(map[string]struct{}, len(s.cfg.ResumeKeys))
-	for _, key := range s.cfg.ResumeKeys {
-		resume[strings.ToLower(strings.TrimSpace(key))] = struct{}{}
+	hosts, total, skipped, err := s.planJobs(ctx, cleanedTargets, ports, protocols)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
 	}
-	skipped := 0
-	var jobs []job
-	for _, t := range cleanedTargets {
-		host, extraPort := splitHostExtraPort(t)
-		seen := map[int]struct{}{}
-		for _, p := range ports {
-			if _, ok := seen[p]; ok {
-				continue
-			}
-			seen[p] = struct{}{}
-			for _, ip := range resolved[host] {
-				if s.isExcluded(host, ip) {
-					continue
-				}
-				for _, transport := range protocols {
-					candidate := job{input: t, host: host, ip: ip, port: p, transport: transport}
-					if _, ok := resume[scanJobKey(candidate.transport, candidate.ip, candidate.port)]; ok {
-						skipped++
-						continue
-					}
-					jobs = append(jobs, candidate)
-				}
-			}
-		}
-		if extraPort > 0 {
-			if _, ok := seen[extraPort]; !ok {
-				for _, ip := range resolved[host] {
-					if s.isExcluded(host, ip) {
-						continue
-					}
-					for _, transport := range protocols {
-						candidate := job{input: t, host: host, ip: ip, port: extraPort, transport: transport}
-						if _, ok := resume[scanJobKey(candidate.transport, candidate.ip, candidate.port)]; ok {
-							skipped++
-							continue
-						}
-						jobs = append(jobs, candidate)
-					}
-				}
-			}
-		}
-	}
-	total := len(jobs)
 
 	if total == 0 {
-		if skipped > 0 {
-			report := &ScanReport{StartedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(), Stats: ScanStats{Total: skipped, Skipped: skipped}}
+		if skipped > 0 || err != nil {
+			report := &ScanReport{StartedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(), Canceled: err != nil, Stats: ScanStats{Total: skipped, Skipped: skipped}}
 			report.Results = append(report.Results, s.cfg.ResumeResults...)
 			for _, result := range s.cfg.ResumeResults {
 				incrementStats(&report.Stats, result)
@@ -193,36 +113,11 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 		}
 		return nil, errors.New("portscan: all targets or ports excluded")
 	}
-	// Per-host gates: bounded semaphore per resolved host name. We allocate
-	// upfront so workers never need to mutate the map.
-	hostGates := make(map[string]chan struct{}, resolvedCount)
-	for _, ips := range resolved {
-		for _, ip := range ips {
-			if hostGates[ip] == nil {
-				hostGates[ip] = make(chan struct{}, s.cfg.PerHostConcurrency)
-			}
-		}
-	}
-
 	resultsCh := make(chan *Result, 64)
 	adaptive := newAdaptiveGate(s.cfg)
 
 	var wg sync.WaitGroup
-	dispatch := func(j job) {
-		// Honour both per-host and global concurrency caps.
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		select {
-		case hostGates[j.ip] <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-		defer func() {
-			<-hostGates[j.ip]
-		}()
+	dispatch := func(j scanJob) {
 		if !adaptive.acquire(ctx) {
 			return
 		}
@@ -252,7 +147,8 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 	if workerCount < 1 {
 		workerCount = 1
 	}
-	jobCh := make(chan job)
+	jobCh := make(chan scanJob, workerCount)
+	completed := make(chan *scanHost, workerCount)
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
 		go func() {
@@ -266,20 +162,16 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 						return
 					}
 					dispatch(j)
+					select {
+					case completed <- j.address:
+					case <-ctx.Done():
+						return
+					}
 				}
 			}
 		}()
 	}
-	go func() {
-		defer close(jobCh)
-		for _, j := range jobs {
-			select {
-			case <-ctx.Done():
-				return
-			case jobCh <- j:
-			}
-		}
-	}()
+	go streamJobs(ctx, hosts, total, s.cfg.PerHostConcurrency, ports, protocols, jobCh, completed)
 	go func() {
 		wg.Wait()
 		close(resultsCh)
@@ -332,8 +224,260 @@ func (s *Scanner) RunReport(ctx context.Context, targets []string, progress Repo
 	return report, nil
 }
 
-func scanJobKey(transport, ip string, port int) string {
-	return strings.ToLower(strings.TrimSpace(transport)) + "|" + strings.ToLower(strings.Trim(strings.TrimSpace(ip), "[]")) + "|" + strconv.Itoa(port)
+type scanTarget struct {
+	input, host string
+	extraPort   int
+}
+
+type scanPort struct {
+	port      int
+	transport string
+}
+
+type scanHost struct {
+	ip       string
+	targets  []scanTarget
+	resume   map[scanPort]struct{}
+	target   int
+	attempt  int
+	pending  int
+	inflight int
+}
+
+type scanJob struct {
+	input, host, ip string
+	port            int
+	transport       string
+	address         *scanHost
+}
+
+func (s *Scanner) planJobs(ctx context.Context, inputs []string, ports []int, protocols []string) ([]*scanHost, int, int, error) {
+	targets := make([]scanTarget, 0, len(inputs))
+	seen := make(map[string]bool, len(inputs))
+	var names []string
+	hasPort := func(port int) bool {
+		i := sort.SearchInts(ports, port)
+		return i < len(ports) && ports[i] == port
+	}
+	for _, input := range inputs {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		host, extra := splitHostExtraPort(input)
+		if hasPort(extra) {
+			extra = 0
+		}
+		targets = append(targets, scanTarget{input: input, host: host, extraPort: extra})
+		if !s.cfg.SkipResolve && !seen[host] {
+			seen[host] = true
+			if _, _, err := net.ParseCIDR(host); err != nil && net.ParseIP(host) == nil {
+				names = append(names, host)
+			}
+		}
+	}
+	lookups, err := resolveHostnames(ctx, names, netx.Resolver(ctx).LookupHost)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	resolved := make(map[string][]string, len(targets))
+	resolvedCount := 0
+	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		host := target.host
+		if _, ok := resolved[host]; ok {
+			continue
+		}
+		ips, cidr, truncated := expandCIDR(ctx, host, s.cfg.MaxIPs-resolvedCount)
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		if truncated {
+			return nil, 0, 0, fmt.Errorf("portscan: CIDR %q exceeds max_ips=%d", host, s.cfg.MaxIPs)
+		}
+		if !cidr {
+			var lookedUp bool
+			ips, lookedUp = lookups[host]
+			if !lookedUp {
+				ips = []string{host}
+			}
+		}
+		resolved[host] = ips
+		resolvedCount += len(ips)
+		if resolvedCount > s.cfg.MaxIPs {
+			return nil, 0, 0, fmt.Errorf("portscan: resolved address count exceeds max_ips=%d", s.cfg.MaxIPs)
+		}
+	}
+
+	resume := make(map[string]map[scanPort]struct{})
+	baseSkipped := make(map[string]int)
+	for _, key := range s.cfg.ResumeKeys {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		transport, addrPort, _ := strings.Cut(strings.ToLower(strings.TrimSpace(key)), "|")
+		i := strings.LastIndexByte(addrPort, '|')
+		if i < 0 || !containsString(protocols, transport) {
+			continue
+		}
+		ip, rawPort := addrPort[:i], addrPort[i+1:]
+		port, err := strconv.Atoi(rawPort)
+		if err != nil || port <= 0 || strconv.Itoa(port) != rawPort {
+			continue
+		}
+		if resume[ip] == nil {
+			resume[ip] = make(map[scanPort]struct{})
+		}
+		entry := scanPort{port, transport}
+		if _, exists := resume[ip][entry]; !exists && hasPort(port) {
+			baseSkipped[ip]++
+		}
+		resume[ip][entry] = struct{}{}
+	}
+	byIP := make(map[string]*scanHost)
+	var hosts []*scanHost
+	var total, skipped int
+	for _, target := range targets {
+		for _, ip := range resolved[target.host] {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, 0, err
+			}
+			if s.isExcluded(target.host, ip) {
+				continue
+			}
+			key := strings.ToLower(strings.Trim(strings.TrimSpace(ip), "[]"))
+			entries := resume[key]
+			n := len(ports) * len(protocols)
+			k := baseSkipped[key]
+			if target.extraPort > 0 {
+				n += len(protocols)
+				for _, transport := range protocols {
+					if _, ok := entries[scanPort{target.extraPort, transport}]; ok {
+						k++
+					}
+				}
+			}
+			total += n - k
+			skipped += k
+			if k == n {
+				continue
+			}
+			address := byIP[ip]
+			if address == nil {
+				address = &scanHost{ip: ip, resume: entries}
+				byIP[ip] = address
+				hosts = append(hosts, address)
+			}
+			address.targets = append(address.targets, target)
+			address.pending += n - k
+		}
+	}
+	return hosts, total, skipped, nil
+}
+
+func resolveHostnames(ctx context.Context, names []string, lookup func(context.Context, string) ([]string, error)) (map[string][]string, error) {
+	resolved := make([][]string, len(names))
+	indices := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < min(32, len(names)); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range indices {
+				if ctx.Err() != nil {
+					return
+				}
+				hostCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				ips, _ := lookup(hostCtx, names[i])
+				cancel()
+				resolved[i] = dedupResolvedIPs(ips, names[i])
+			}
+		}()
+	}
+send:
+	for i := range names {
+		select {
+		case <-ctx.Done():
+			break send
+		case indices <- i:
+		}
+	}
+	close(indices)
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	byName := make(map[string][]string, len(names))
+	for i, name := range names {
+		byName[name] = resolved[i]
+	}
+	return byName, nil
+}
+
+func (h *scanHost) nextJob(ctx context.Context, ports []int, protocols []string) (scanJob, bool) {
+	for h.target < len(h.targets) && ctx.Err() == nil {
+		target := h.targets[h.target]
+		portIndex, protocolIndex := h.attempt/len(protocols), h.attempt%len(protocols)
+		port := target.extraPort
+		if portIndex < len(ports) {
+			port = ports[portIndex]
+		} else if portIndex > len(ports) || port <= 0 {
+			h.target++
+			h.attempt = 0
+			continue
+		}
+		h.attempt++
+		transport := protocols[protocolIndex]
+		if _, ok := h.resume[scanPort{port, transport}]; ok {
+			continue
+		}
+		return scanJob{input: target.input, host: target.host, ip: h.ip, port: port, transport: transport, address: h}, true
+	}
+	return scanJob{}, false
+}
+
+func streamJobs(ctx context.Context, ready []*scanHost, total, perHost int, ports []int, protocols []string, jobs chan<- scanJob, completed <-chan *scanHost) {
+	defer close(jobs)
+	// The ring holds only addresses with undispatched work and an available slot.
+	head, size := 0, len(ready)
+	push := func(h *scanHost) {
+		ready[(head+size)%len(ready)] = h
+		size++
+	}
+	var out chan<- scanJob
+	var job scanJob
+	for total > 0 && ctx.Err() == nil {
+		if out == nil && size > 0 {
+			h := ready[head]
+			head = (head + 1) % len(ready)
+			size--
+			var ok bool
+			job, ok = h.nextJob(ctx, ports, protocols)
+			if !ok {
+				return
+			}
+			out = jobs
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case out <- job:
+			h := job.address
+			h.pending--
+			h.inflight++
+			if h.pending > 0 && h.inflight < perHost {
+				push(h)
+			}
+			out = nil
+		case h := <-completed:
+			h.inflight--
+			total--
+			if h.pending > 0 && h.inflight == perHost-1 {
+				push(h)
+			}
+		}
+	}
 }
 
 func (s *Scanner) protocols() []string {
@@ -469,6 +613,7 @@ type adaptiveGate struct {
 	inflight  int
 	sampleN   int
 	sampleBad int
+	changed   chan struct{}
 }
 
 func newAdaptiveGate(cfg Config) *adaptiveGate {
@@ -476,23 +621,31 @@ func newAdaptiveGate(cfg Config) *adaptiveGate {
 }
 
 func (g *adaptiveGate) acquire(ctx context.Context) bool {
-	for {
+	for ctx.Err() == nil {
 		g.mu.Lock()
 		if g.inflight < g.limit {
 			g.inflight++
 			g.mu.Unlock()
 			return true
 		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
 		g.mu.Unlock()
-		timer := time.NewTimer(5 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
 			return false
-		case <-timer.C:
+		case <-changed:
 		}
+	}
+	return false
+}
+
+func (g *adaptiveGate) notifyLocked() {
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
 	}
 }
 
@@ -500,6 +653,9 @@ func (g *adaptiveGate) release() {
 	g.mu.Lock()
 	if g.inflight > 0 {
 		g.inflight--
+		if g.inflight < g.limit {
+			g.notifyLocked()
+		}
 	}
 	g.mu.Unlock()
 }
@@ -527,6 +683,9 @@ func (g *adaptiveGate) feedback(result *Result) {
 		g.limit += maxInt(g.limit/8, 1)
 		if g.limit > g.max {
 			g.limit = g.max
+		}
+		if g.inflight < g.limit {
+			g.notifyLocked()
 		}
 	}
 	g.sampleN = 0
@@ -566,7 +725,7 @@ func dedupResolvedIPs(ips []string, fallback string) []string {
 	return out
 }
 
-func expandCIDR(raw string, limit int) ([]string, bool, bool) {
+func expandCIDR(ctx context.Context, raw string, limit int) ([]string, bool, bool) {
 	ip, network, err := net.ParseCIDR(strings.TrimSpace(raw))
 	if err != nil || network == nil {
 		return nil, false, false
@@ -583,6 +742,9 @@ func expandCIDR(raw string, limit int) ([]string, bool, bool) {
 	}
 	out := make([]string, 0, minInt(limit, 256))
 	for network.Contains(ip) {
+		if ctx.Err() != nil {
+			return nil, true, false
+		}
 		if len(out) >= limit {
 			return out, true, true
 		}
@@ -638,6 +800,8 @@ func (s *Scanner) probeTCP(ctx context.Context, input, host, ip string, port int
 			continue
 		}
 		latency := time.Since(t0).Milliseconds()
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
 		banner := ""
 		serviceHint := wellKnownService(port)
 		grabUnsolicitedBanner := s.cfg.GrabBanner
@@ -759,20 +923,15 @@ func (s *Scanner) probeUDP(ctx context.Context, input, host, ip string, port int
 			}
 			return &Result{Target: input, IP: ip, Port: port, Transport: "udp", State: classifyTCPError(err), Error: cleanError(err.Error()), Attempts: attempt, LatencyMS: time.Since(t0).Milliseconds(), Service: wellKnownService(port), Confidence: 0.1}
 		}
-		payload := udpProbePayload(port)
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-		if _, err = conn.Write(payload); err != nil {
-			_ = conn.Close()
+		buf, readErr, err := s.exchangeUDP(ctx, conn, port, timeout)
+		if err != nil {
 			if attempt < maxAttempts && shouldRetry(err) {
 				continue
 			}
 			return &Result{Target: input, IP: ip, Port: port, Transport: "udp", State: classifyTCPError(err), Error: cleanError(err.Error()), Attempts: attempt, LatencyMS: time.Since(t0).Milliseconds(), Service: wellKnownService(port), Confidence: 0.1}
 		}
-		buf := make([]byte, s.cfg.UDPReadMaxBytes)
-		n, readErr := conn.Read(buf)
-		_ = conn.Close()
-		if n > 0 {
-			banner := cleanPrintable(buf[:n])
+		if len(buf) > 0 {
+			banner := cleanPrintable(buf)
 			service, protocol := classifyBanner(port, banner)
 			if service == "" {
 				service = wellKnownService(port)
@@ -793,6 +952,19 @@ func (s *Scanner) probeUDP(ctx context.Context, input, host, ip string, port int
 		}
 	}
 	return &Result{Target: input, IP: ip, Port: port, Transport: "udp", State: StateOpenFiltered, Service: wellKnownService(port), Protocol: "udp"}
+}
+
+func (s *Scanner) exchangeUDP(ctx context.Context, conn net.Conn, port int, timeout time.Duration) (response []byte, readErr, writeErr error) {
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write(udpProbePayload(port)); err != nil {
+		return nil, nil, err
+	}
+	buf := make([]byte, s.cfg.UDPReadMaxBytes)
+	n, err := conn.Read(buf)
+	return buf[:n], err, nil
 }
 
 func dialUDPWithCtx(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {

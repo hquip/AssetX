@@ -285,24 +285,14 @@ func (j *portscanJob) update(ev portscan.ProgressEvent) {
 	j.mu.Unlock()
 }
 
-func (j *portscanJob) finish(report *portscan.ScanReport, err error) {
+func (j *portscanJob) finish(report *portscan.ScanReport, results []*portscan.Result, status, errMsg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.FinishedAt = time.Now().UTC()
 	j.Report = report
-	if report != nil {
-		j.Results = filterPortscanResults(report.Results, j.IncludeNonOpen)
-	}
-	if err != nil {
-		j.Status = "error"
-		j.Error = err.Error()
-		return
-	}
-	if report != nil && report.Canceled {
-		j.Status = "canceled"
-		return
-	}
-	j.Status = "done"
+	j.Results = results
+	j.Status = status
+	j.Error = errMsg
 }
 
 func filterPortscanResults(results []*portscan.Result, includeNonOpen bool) []*portscan.Result {
@@ -327,18 +317,17 @@ func portscanResultResumeKey(result *portscan.Result) string {
 	return strings.ToLower(fmt.Sprintf("%s|%s|%d", result.Transport, ip, result.Port))
 }
 
-func (s *server) persistPortscanJob(job *portscanJob, status, errMsg string) {
-	if !s.dbReady || job == nil {
-		return
+func (j *portscanJob) checkpoint() standalonePortscanCheckpoint {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return standalonePortscanCheckpoint{
+		Progress:  j.Progress,
+		Results:   j.Results, // Published entries are immutable; updates only append.
+		StartedAt: j.StartedAt,
 	}
-	job.mu.RLock()
-	snapshot := standalonePortscanCheckpoint{
-		Progress:  job.Progress,
-		Results:   append([]*portscan.Result(nil), job.Results...),
-		StartedAt: job.StartedAt,
-	}
-	jobID := job.ID
-	job.mu.RUnlock()
+}
+
+func persistPortscanCheckpoint(jobID string, snapshot standalonePortscanCheckpoint, status, errMsg string) {
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		log.Printf("[portscan checkpoint] marshal %s: %v", jobID, err)
@@ -369,15 +358,42 @@ func (s *server) persistPortscanJob(job *portscanJob, status, errMsg string) {
 
 func (s *server) runPortscanJob(job *portscanJob, scanner *portscan.Scanner, targets []string, ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
-	lastPersist := time.Now()
+	var persist func(standalonePortscanCheckpoint, string, string)
+	if s.dbReady {
+		persist = func(snapshot standalonePortscanCheckpoint, status, errMsg string) {
+			persistPortscanCheckpoint(job.ID, snapshot, status, errMsg)
+		}
+	}
+	job.run(ctx, scanner, targets, persist)
+}
+
+func (job *portscanJob) run(ctx context.Context, scanner *portscan.Scanner, targets []string, persist func(standalonePortscanCheckpoint, string, string)) {
+	var checkpoint, flushed chan struct{}
+	if persist != nil {
+		checkpoint = make(chan struct{}, 1)
+		flushed = make(chan struct{})
+		go func() {
+			defer close(flushed)
+			for range checkpoint {
+				persist(job.checkpoint(), "running", "")
+			}
+		}()
+	}
+	lastScheduled := time.Now()
 	report, runErr := scanner.RunReport(ctx, targets, func(ev portscan.ProgressEvent) {
 		job.update(ev)
-		if ev.Done == ev.Total || ev.Done%64 == 0 || time.Since(lastPersist) >= 2*time.Second {
-			s.persistPortscanJob(job, "running", "")
-			lastPersist = time.Now()
+		if checkpoint != nil && ev.Done != ev.Total && (ev.Done%64 == 0 || time.Since(lastScheduled) >= 2*time.Second) {
+			select {
+			case checkpoint <- struct{}{}:
+			default:
+			}
+			lastScheduled = time.Now()
 		}
 	})
-	job.finish(report, runErr)
+	snapshot := job.checkpoint()
+	if report != nil {
+		snapshot.Results = filterPortscanResults(report.Results, job.IncludeNonOpen)
+	}
 	status := "done"
 	errMsg := ""
 	if runErr != nil {
@@ -385,7 +401,12 @@ func (s *server) runPortscanJob(job *portscanJob, scanner *portscan.Scanner, tar
 	} else if report != nil && report.Canceled {
 		status = "canceled"
 	}
-	s.persistPortscanJob(job, status, errMsg)
+	if checkpoint != nil {
+		close(checkpoint)
+		<-flushed
+		persist(snapshot, status, errMsg)
+	}
+	job.finish(report, snapshot.Results, status, errMsg)
 }
 
 func (s *server) startRecoveredPortscan(cp core.TaskCheckpoint) error {
@@ -576,7 +597,7 @@ func (s *server) handleActivePortscan(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		go s.runPortscanJob(job, scanner, targets, ctx, cancel)
-		writeJSON(w, http.StatusAccepted, map[string]any{"scan_id": job.ID, "status": job.Status, "targets": targets})
+		writeJSON(w, http.StatusAccepted, map[string]any{"scan_id": job.ID, "status": "running", "targets": targets})
 		return
 	}
 
@@ -632,14 +653,8 @@ func (s *server) handleActivePortscanStatus(w http.ResponseWriter, r *http.Reque
 		limit = 500
 	}
 	job.mu.RLock()
-	defer job.mu.RUnlock()
-	end := offset + limit
-	if end > len(job.Results) {
-		end = len(job.Results)
-	}
-	if offset > end {
-		offset = end
-	}
+	offset = min(offset, len(job.Results))
+	end := offset + min(limit, len(job.Results)-offset)
 	page := append([]*portscan.Result(nil), job.Results[offset:end]...)
 	response := map[string]any{
 		"scan_id": job.ID, "status": job.Status, "error": job.Error,
@@ -653,6 +668,7 @@ func (s *server) handleActivePortscanStatus(w http.ResponseWriter, r *http.Reque
 		response["hosts"] = job.Report.Hosts
 		response["duration_ms"] = job.Report.DurationMS
 	}
+	job.mu.RUnlock()
 	writeJSON(w, 200, response)
 }
 

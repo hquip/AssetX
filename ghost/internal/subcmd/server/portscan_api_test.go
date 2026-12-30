@@ -2,11 +2,14 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,4 +198,162 @@ func waitPortscanDone(t *testing.T, s *server, id string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("portscan %s did not finish", id)
+}
+
+type slowPortscanStatusWriter struct {
+	*httptest.ResponseRecorder
+	writing chan struct{}
+	release chan struct{}
+}
+
+func (w *slowPortscanStatusWriter) Write(p []byte) (int, error) {
+	close(w.writing)
+	<-w.release
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestPortscanStatusWriteDoesNotBlockProgress(t *testing.T) {
+	job := &portscanJob{ID: "scan", Status: "running", IncludeNonOpen: true}
+	s := &server{portscanJobs: map[string]*portscanJob{job.ID: job}}
+	job.update(portscan.ProgressEvent{Done: 1, Total: 2, Result: &portscan.Result{Port: 80}})
+	writer := &slowPortscanStatusWriter{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(writer.release) })
+	defer release()
+	poll := func(w http.ResponseWriter) {
+		s.handleActivePortscanStatus(w, httptest.NewRequest(http.MethodGet, "/api/active/portscan/status?id=scan", nil))
+	}
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		poll(writer)
+	}()
+	select {
+	case <-writer.writing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first status poll did not reach the response writer")
+	}
+
+	updated := make(chan struct{})
+	go func() {
+		job.update(portscan.ProgressEvent{Done: 2, Total: 2, Result: &portscan.Result{Port: 443}})
+		close(updated)
+	}()
+	select {
+	case <-updated:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a slow status response held the job lock")
+	}
+	second := httptest.NewRecorder()
+	poll(second)
+	release()
+	select {
+	case <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first status poll did not finish")
+	}
+	check := func(rec *httptest.ResponseRecorder, done int) {
+		t.Helper()
+		var response struct {
+			Progress portscan.ProgressEvent
+			Results  []*portscan.Result
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Progress.Done != done || len(response.Results) != done {
+			t.Fatalf("expected progress and result count %d; got %s (err %v)", done, rec.Body.String(), err)
+		}
+	}
+	check(writer.ResponseRecorder, 1)
+	check(second, 2)
+}
+
+func TestPortscanSlowCheckpointDoesNotBlockProgress(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	writing, releaseWrite := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseWrite) })
+	defer release()
+	go func() {
+		for n := 0; ; n++ {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			if n == 64 {
+				select {
+				case <-writing:
+				case <-ctx.Done():
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	targets := make([]string, 193)
+	for i := range targets {
+		targets[i] = fmt.Sprintf("http://127.0.0.1/%d", i)
+	}
+	scanner := portscan.New(portscan.Config{
+		Ports: []int{listener.Addr().(*net.TCPAddr).Port}, SkipResolve: true,
+		Concurrency: 1, GrabBanner: true, BannerTimeout: 4 * time.Second,
+	})
+	job := &portscanJob{ID: "scan", Status: "running"}
+	s := &server{portscanJobs: map[string]*portscanJob{job.ID: job}}
+	var statuses []string
+	var final standalonePortscanCheckpoint
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		job.run(ctx, scanner, targets, func(snapshot standalonePortscanCheckpoint, status, _ string) {
+			statuses = append(statuses, status)
+			if len(statuses) == 1 {
+				close(writing)
+				<-releaseWrite
+			}
+			final = snapshot
+		})
+	}()
+	select {
+	case <-writing:
+	case <-ctx.Done():
+		t.Fatal("checkpoint writer did not start")
+	}
+
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		rec := httptest.NewRecorder()
+		s.handleActivePortscanStatus(rec, httptest.NewRequest(http.MethodGet, "/api/active/portscan/status?id=scan", nil))
+		var response struct {
+			Status   string
+			Progress portscan.ProgressEvent
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Status != "running" {
+			t.Fatalf("published terminal status before checkpoint flush: %q", response.Status)
+		}
+		if response.Progress.Done == len(targets) {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("progress stalled while checkpoint persistence was blocked")
+		}
+	}
+	release()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("checkpoint writer did not flush")
+	}
+	if fmt.Sprint(statuses) != "[running running done]" || len(final.Results) != len(targets) {
+		t.Fatalf("expected coalesced progress followed by complete checkpoint: statuses=%v results=%d", statuses, len(final.Results))
+	}
+	waitPortscanDone(t, s, job.ID)
 }

@@ -6400,6 +6400,12 @@ function renderPortscan(data, elapsedMs) {
   const eta = rate > 0 && total > done ? Math.ceil((total - done) / rate) : 0;
   $('#psStats').style.display = 'block';
   $('#psStats').textContent = `任务 ${done}/${total} · 开放 ${stats.open || 0} · 关闭 ${stats.closed || 0} · 超时 ${stats.timeout || 0} · 过滤 ${stats.filtered || 0} · open|filtered ${stats.open_filtered || 0} · reset ${stats.reset || 0} · ${rate.toFixed ? rate.toFixed(1) : rate} ports/s · 并发 ${stats.current_concurrency || 0}${eta ? ' · ETA ' + eta + 's' : ''}`;
+  if (elapsedMs !== undefined && data.status !== 'running') {
+    $('#psMsg').textContent = `[${data.status === 'canceled' ? 'STOP' : data.status === 'error' ? 'ERR' : 'OK'}] ${stats.open || 0} 个开放端口 / ${elapsedMs}ms${lastPortscan.length > 2000 ? ' · 表格显示最近 2000 条' : ''}`;
+  }
+}
+
+function renderPortscanResults() {
   const visible = lastPortscan.slice(-2000);
   $('#psBody').innerHTML = visible.map(r => {
     const state = r.state || 'open';
@@ -6422,9 +6428,6 @@ function renderPortscan(data, elapsedMs) {
   $('#psDownloadGrouped').disabled = lastPortscan.length === 0;
   $('#psDownloadCSV').disabled = lastPortscan.length === 0;
   $('#psDownloadHTML').disabled = lastPortscan.length === 0;
-  if (elapsedMs !== undefined && data.status !== 'running') {
-    $('#psMsg').textContent = `[${data.status === 'canceled' ? 'STOP' : data.status === 'error' ? 'ERR' : 'OK'}] ${stats.open || 0} 个开放端口 / ${elapsedMs}ms${lastPortscan.length > visible.length ? ' · 表格显示最近 2000 条' : ''}`;
-  }
 }
 
 async function pollPortscan(id, startedAt) {
@@ -6437,6 +6440,13 @@ async function pollPortscan(id, startedAt) {
     if (page.length) {
       lastPortscan.push(...page);
       offset += page.length;
+      renderPortscanResults();
+    }
+    if (!data.has_more && data.status !== 'running') {
+      renderPortscan(data, Date.now() - startedAt);
+      activePortscanID = '';
+      $('#psCancel').disabled = true;
+      return;
     }
     renderPortscan(data);
     const p = data.progress || {};
@@ -6445,12 +6455,6 @@ async function pollPortscan(id, startedAt) {
     const total = stats.total || p.total || 0;
     $('#psMsg').textContent = `[扫描中] ${done}/${total} · ${Math.round(stats.average_rate || p.rate || 0)} ports/s · ID ${id}`;
     if (data.has_more) continue;
-    if (data.status !== 'running') {
-      renderPortscan(data, Date.now() - startedAt);
-      activePortscanID = '';
-      $('#psCancel').disabled = true;
-      return;
-    }
     await new Promise(resolve => setTimeout(resolve, 600));
   }
 }
@@ -6487,6 +6491,7 @@ $('#psRun').onclick = async () => {
   $('#psRun').disabled = true;
   $('#psStats').style.display = 'none';
   lastPortscan = [];
+  renderPortscanResults();
   try {
     const t0 = Date.now();
     const r = await fetch('/api/active/portscan', {
@@ -6503,6 +6508,7 @@ $('#psRun').onclick = async () => {
     } else {
       lastPortscan = data.results || [];
       data.status = data.truncated ? 'canceled' : 'done';
+      renderPortscanResults();
       renderPortscan(data, Date.now() - t0);
     }
   } catch (e) {

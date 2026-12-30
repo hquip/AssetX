@@ -145,10 +145,14 @@ func (f *flags) run(cmd *cobra.Command, args []string) error {
 	defer cancel()
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
-		<-sigCh
-		fmt.Fprintln(os.Stderr, "[!] 收到中断信号，停止扫描")
-		cancel()
+		select {
+		case <-ctx.Done():
+		case <-sigCh:
+			fmt.Fprintln(os.Stderr, "[!] 收到中断信号，停止扫描")
+			cancel()
+		}
 	}()
 
 	var lastDone int
