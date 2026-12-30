@@ -38,19 +38,18 @@ func startPortscanTestListener(t *testing.T) (net.Listener, int) {
 
 func TestPortscanRequestProbeDefaults(t *testing.T) {
 	s := &server{}
-	zero, two := 0, 2
 	for _, tc := range []struct {
 		name string
 		req  portscanReq
 		want portscan.Config
 	}{
-		{"omitted", portscanReq{}, portscan.Config{Concurrency: 500, PerHostConcurrency: 100, Timeout: 1500 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond, RetryPerPort: 1}},
-		{"overridden", portscanReq{Concurrency: 80, PerHostConcurrency: 30, TimeoutMs: 2000, RetryTimeoutMs: 3000, RetryPerPort: &two},
+		{"omitted", portscanReq{}, portscan.Config{Concurrency: 500, PerHostConcurrency: 200, Timeout: 1200 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
+		{"overridden", portscanReq{Concurrency: 80, PerHostConcurrency: 30, TimeoutMs: 2000, RetryTimeoutMs: 3000, RetryPerPort: 2},
 			portscan.Config{Concurrency: 80, PerHostConcurrency: 30, Timeout: 2 * time.Second, RetryTimeout: 3 * time.Second, RetryPerPort: 2}},
-		{"zero retries", portscanReq{RetryPerPort: &zero},
-			portscan.Config{Concurrency: 500, PerHostConcurrency: 100, Timeout: 1500 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
+		{"zero retries", portscanReq{RetryPerPort: 0},
+			portscan.Config{Concurrency: 500, PerHostConcurrency: 200, Timeout: 1200 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
 		{"positive timeout below minimum", portscanReq{TimeoutMs: 1, RetryTimeoutMs: 99},
-			portscan.Config{Concurrency: 500, PerHostConcurrency: 100, Timeout: 100 * time.Millisecond, RetryTimeout: 100 * time.Millisecond, RetryPerPort: 1}},
+			portscan.Config{Concurrency: 500, PerHostConcurrency: 200, Timeout: 100 * time.Millisecond, RetryTimeout: 100 * time.Millisecond}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.req.Targets = []string{"127.0.0.1"}
@@ -63,6 +62,34 @@ func TestPortscanRequestProbeDefaults(t *testing.T) {
 			if got.Concurrency != want.Concurrency || got.PerHostConcurrency != want.PerHostConcurrency ||
 				got.Timeout != want.Timeout || got.RetryTimeout != want.RetryTimeout || got.RetryPerPort != want.RetryPerPort {
 				t.Fatalf("unexpected request config: %+v; want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestPortscanAsyncDeadline(t *testing.T) {
+	s := &server{}
+	for _, tc := range []struct {
+		name    string
+		seconds int
+		want    time.Duration
+	}{
+		{"omitted", 0, time.Hour},
+		{"negative", -1, time.Hour},
+		{"short explicit", 30, 30 * time.Second},
+		{"long explicit", 5400, 90 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := time.Now()
+			ctx, cancel := s.asyncPortscanContext(tc.seconds)
+			defer cancel()
+			deadline, ok := ctx.Deadline()
+			if !ok || deadline.Before(before.Add(tc.want)) || deadline.After(time.Now().Add(tc.want)) {
+				t.Fatalf("deadline = %v, want %v from now", deadline, tc.want)
+			}
+			cancel()
+			if ctx.Err() != context.Canceled {
+				t.Fatalf("after cancellation: %v", ctx.Err())
 			}
 		})
 	}

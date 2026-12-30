@@ -93,7 +93,7 @@ func New() *cobra.Command {
 	cmd.Flags().IntVar(&f.perHostConcurrency, "per-host", portscan.DefaultPerHostConcurrency, "单主机并发上限（防触发 SYN-flood 防护）")
 	cmd.Flags().IntVar(&f.timeoutMs, "timeout", int(portscan.DefaultTimeout.Milliseconds()), "首次连接超时（毫秒）")
 	cmd.Flags().IntVar(&f.retryTimeoutMs, "retry-timeout", int(portscan.DefaultRetryTimeout.Milliseconds()), "重试连接超时（毫秒）")
-	cmd.Flags().IntVar(&f.retryPerPort, "retry", portscan.DefaultRetryPerPort, "单端口失败重试次数")
+	cmd.Flags().IntVar(&f.retryPerPort, "retry", 0, "单端口失败重试次数")
 	cmd.Flags().BoolVar(&f.noBanner, "no-banner", false, "禁用 banner 抓取")
 	cmd.Flags().IntVar(&f.bannerTimeoutMs, "banner-timeout", 1500, "banner 读取超时（毫秒）")
 	cmd.Flags().BoolVar(&f.serviceDetection, "service-detection", true, "启用 HTTP/TLS/数据库/远程服务识别")

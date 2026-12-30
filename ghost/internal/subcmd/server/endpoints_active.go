@@ -9,9 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +59,10 @@ func activeReqCtx(r *http.Request, requestedTimeoutSec int) (context.Context, co
 // runner proxy unchanged.
 func (s *server) activeNetworkCtx(r *http.Request, requestedTimeoutSec int, proxyOverride string) (context.Context, context.CancelFunc) {
 	ctx, cancel := activeReqCtx(r, requestedTimeoutSec)
+	return s.withActiveNetworkPolicy(ctx, proxyOverride), cancel
+}
+
+func (s *server) withActiveNetworkPolicy(ctx context.Context, proxyOverride string) context.Context {
 	appCfg := s.configSnapshot()
 	proxy := strings.TrimSpace(appCfg.Runner.Proxy)
 	if override := strings.TrimSpace(proxyOverride); override != "" {
@@ -70,7 +74,7 @@ func (s *server) activeNetworkCtx(r *http.Request, requestedTimeoutSec int, prox
 		Proxy:      proxy,
 		NoProxy:    policy.NoProxy,
 		DNSServers: appCfg.Runner.DNSServers,
-	}), cancel
+	})
 }
 
 // ---- /api/active/subbrute ----
@@ -233,7 +237,7 @@ type portscanReq struct {
 	PerHostConcurrency  int      `json:"per_host_concurrency"`
 	TimeoutMs           int      `json:"timeout_ms"`
 	RetryTimeoutMs      int      `json:"retry_timeout_ms"`
-	RetryPerPort        *int     `json:"retry_per_port"`
+	RetryPerPort        int      `json:"retry_per_port"`
 	GrabBanner          bool     `json:"grab_banner"`
 	BannerTimeoutMs     int      `json:"banner_timeout_ms"`
 	ServiceDetection    bool     `json:"service_detection"`
@@ -429,7 +433,7 @@ func (s *server) startRecoveredPortscan(cp core.TaskCheckpoint) error {
 	}
 	cfg.ResumeKeys = resumeKeys
 	cfg.ResumeResults = resumeResults
-	jobCtx, cancel := s.activeNetworkCtx(httptest.NewRequest(http.MethodPost, "/api/active/portscan", nil), envelope.Request.HardTimeoutSec, "")
+	jobCtx, cancel := s.asyncPortscanContext(envelope.Request.HardTimeoutSec)
 	startedAt := saved.StartedAt
 	if startedAt.IsZero() {
 		startedAt = cp.CreatedAt
@@ -522,10 +526,6 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		}
 		return time.Duration(maxInt(ms, 100)) * time.Millisecond
 	}
-	retryPerPort := portscan.DefaultRetryPerPort
-	if req.RetryPerPort != nil {
-		retryPerPort = *req.RetryPerPort
-	}
 	cfg := portscan.Config{
 		Protocol:            req.Protocol,
 		Protocols:           req.Protocols,
@@ -543,7 +543,7 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		PerHostConcurrency:  req.PerHostConcurrency,
 		Timeout:             probeTimeout(req.TimeoutMs),
 		RetryTimeout:        probeTimeout(req.RetryTimeoutMs),
-		RetryPerPort:        retryPerPort,
+		RetryPerPort:        req.RetryPerPort,
 		GrabBanner:          req.GrabBanner,
 		BannerTimeout:       time.Duration(maxInt(req.BannerTimeoutMs, 100)) * time.Millisecond,
 		ServiceDetection:    req.ServiceDetection,
@@ -553,6 +553,16 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		SkipResolve:         req.SkipResolve,
 	}
 	return targets, cfg, nil
+}
+
+func (s *server) asyncPortscanContext(requestedTimeoutSec int) (context.Context, context.CancelFunc) {
+	timeout := time.Hour
+	if requestedTimeoutSec > 0 {
+		seconds := min(int64(requestedTimeoutSec), math.MaxInt64/int64(time.Second))
+		timeout = time.Duration(seconds) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return s.withActiveNetworkPolicy(ctx, ""), cancel
 }
 
 func (s *server) handleActivePortscan(w http.ResponseWriter, r *http.Request) {
@@ -572,11 +582,7 @@ func (s *server) handleActivePortscan(w http.ResponseWriter, r *http.Request) {
 	}
 	scanner := portscan.New(cfg)
 	if req.Async {
-		hardTimeout := req.HardTimeoutSec
-		if hardTimeout <= 0 {
-			hardTimeout = activeMaxRuntimeSec
-		}
-		ctx, cancel := s.activeNetworkCtx(r.Clone(context.Background()), hardTimeout, "")
+		ctx, cancel := s.asyncPortscanContext(req.HardTimeoutSec)
 		job := &portscanJob{ID: randomID(), Status: "running", Targets: targets, IncludeNonOpen: req.IncludeNonOpen, StartedAt: time.Now().UTC(), cancel: cancel}
 		s.portscanMu.Lock()
 		if s.portscanJobs == nil {
