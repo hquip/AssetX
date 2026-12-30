@@ -246,11 +246,10 @@ func (s *Scanner) runSYNConfirmReport(
 	progress ReportProgressFunc,
 ) (*ScanReport, error) {
 	report := &ScanReport{
-		StartedAt:  started,
-		Results:    append([]*Result(nil), s.cfg.ResumeResults...),
-		Stats:      ScanStats{Total: total + skipped, Skipped: skipped},
-		ScanType:   ScanTypeSYN,
-		Incomplete: len(synRes.unverified) > 0,
+		StartedAt: started,
+		Results:   append([]*Result(nil), s.cfg.ResumeResults...),
+		Stats:     ScanStats{Total: total + skipped, Skipped: skipped},
+		ScanType:  ScanTypeSYN,
 	}
 	for _, result := range s.cfg.ResumeResults {
 		incrementStats(&report.Stats, result)
@@ -317,6 +316,29 @@ func (s *Scanner) runSYNConfirmReport(
 				}
 			}
 		}
+	}
+
+	// Interleave verifyJobs round-robin across hosts so one slow host cannot
+	// starve verification of other hosts.
+	if len(hosts) > 1 && len(verifyJobs) > 1 {
+		byHost := make([][]scanJob, len(hosts))
+		hostIdx := make(map[*scanHost]int, len(hosts))
+		for i, h := range hosts {
+			hostIdx[h] = i
+		}
+		for _, j := range verifyJobs {
+			i := hostIdx[j.address]
+			byHost[i] = append(byHost[i], j)
+		}
+		interleaved := make([]scanJob, 0, len(verifyJobs))
+		for offset := 0; len(interleaved) < len(verifyJobs); offset++ {
+			for _, list := range byHost {
+				if offset < len(list) {
+					interleaved = append(interleaved, list[offset])
+				}
+			}
+		}
+		verifyJobs = interleaved
 	}
 
 	report.Stats.Completed += synClosedCount
@@ -423,9 +445,7 @@ func (s *Scanner) runSYNConfirmReport(
 			if r == nil {
 				continue
 			}
-			if r.State == StateOpen || s.cfg.IncludeNonOpen {
-				report.Results = append(report.Results, r)
-			}
+			report.Results = append(report.Results, r)
 			report.Stats.Completed++
 			incrementStats(&report.Stats, r)
 			elapsed := time.Since(startedAt).Seconds()
