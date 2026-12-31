@@ -50,7 +50,7 @@ export function normalizeNameKey(name: string): string {
   return name.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-function decodeHtml(str: string): string {
+export function decodeHtml(str: string): string {
   return str
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
@@ -393,6 +393,72 @@ const bilibiliAdapter: SrcRankAdapter = {
   },
 };
 
+/** 9. 同程 LYSRC（实时贡献榜） */
+const lyAdapter: SrcRankAdapter = {
+  sourceKey: 'ly',
+  name: '同程',
+  vendorKeywords: ['同程', 'ly', 'lysrc'],
+  boardMode: 'total',
+  siteUrl: 'https://sec.ly.com/index.php?m=&c=hall&a=index',
+  async fetchPeriod(_period, signal) {
+    const html = await fetchText('https://sec.ly.com/index.php?m=&c=hall&a=index', {}, signal);
+    const items: RankEntry[] = [];
+    const trRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = trRe.exec(html)) !== null && items.length < 100) {
+      const tds = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => decodeHtml(x[1]));
+      if (tds.length < 4) continue;
+      const rank = parseScore(tds[0]);
+      const nick = tds[1];
+      const team = tds[2];
+      const score = parseScore(tds[3]);
+      if (rank > 0 && nick) {
+        items.push({
+          userKey: `ly:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank,
+          score,
+          teamName: team && team !== '-' ? team : undefined,
+        });
+      }
+    }
+    return dedupeEntries(items);
+  },
+};
+
+/** 10. 新浪 SinaSRC（实时英雄榜） */
+const sinaAdapter: SrcRankAdapter = {
+  sourceKey: 'sina',
+  name: '新浪',
+  vendorKeywords: ['新浪', 'sina', '微博'],
+  boardMode: 'total',
+  siteUrl: 'https://sec.sina.com.cn/Hero/index',
+  async fetchPeriod(_period, signal) {
+    const html = await fetchText('https://sec.sina.com.cn/Hero/index', {}, signal);
+    const items: RankEntry[] = [];
+    const trRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = trRe.exec(html)) !== null && items.length < 100) {
+      const tds = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => decodeHtml(x[1]));
+      if (tds.length < 4) continue;
+      const rank = parseScore(tds[0]);
+      const nick = tds[1];
+      const score = parseScore(tds[tds.length - 1]);
+      const team = tds.length >= 5 ? tds[3] : '';
+      if (rank > 0 && nick) {
+        items.push({
+          userKey: `sina:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank,
+          score,
+          teamName: team && team !== '-' ? team : undefined,
+        });
+      }
+    }
+    return dedupeEntries(items);
+  },
+};
+
 export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   xiaomiAdapter,
   bytedanceAdapter,
@@ -402,6 +468,8 @@ export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   ctripAdapter,
   alibabaAdapter,
   bilibiliAdapter,
+  lyAdapter,
+  sinaAdapter,
 ];
 
 export const SRC_RANK_ADAPTER_MAP = new Map<string, SrcRankAdapter>(

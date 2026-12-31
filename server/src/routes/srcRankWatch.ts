@@ -2,7 +2,12 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db';
 import { requireAdmin, requireAuth } from '../auth';
-import { currentMonthlyPeriods, SRC_RANK_ADAPTER_MAP } from '../lib/srcRank/adapters';
+import { currentMonthlyPeriods } from '../lib/srcRank/adapters';
+import {
+  assertSafePublicUrl,
+  fetchCustomSourcePeriod,
+  renderTemplate,
+} from '../lib/srcRank/customAdapter';
 import { dispatchChannelNotification } from '../lib/srcRank/notifier';
 import {
   checkSrcRankSource,
@@ -13,34 +18,7 @@ import {
   parseChannelRow,
   saveSrcRankSettings,
 } from '../lib/srcRank/store';
-import type { ChannelFilter, SrcRankChannelRow } from '../lib/srcRank/types';
-
-function assertSafeWebhookUrl(raw: string): string {
-  let u: URL;
-  try {
-    u = new URL(raw.trim());
-  } catch {
-    throw Object.assign(new Error('Webhook URL 格式无效'), { statusCode: 400 });
-  }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
-    throw Object.assign(new Error('Webhook 仅支持 HTTP/HTTPS 协议'), { statusCode: 400 });
-  }
-  const host = u.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '::1' ||
-    host.startsWith('127.') ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    host.startsWith('169.254.') ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    host.endsWith('.internal') ||
-    host.endsWith('.local')
-  ) {
-    throw Object.assign(new Error('Webhook 不允许指向本机或内网地址'), { statusCode: 400 });
-  }
-  return u.toString();
-}
+import type { ChannelFilter, CustomSourceConfig, SrcRankChannelRow } from '../lib/srcRank/types';
 
 function maskChannel(ch: SrcRankChannelRow) {
   const { secret, ...rest } = ch;
@@ -62,6 +40,42 @@ const snapshotsQuerySchema = z.object({
   q: z.string().max(120).optional().default(''),
   page: z.coerce.number().int().min(1).max(1000).default(1),
   size: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+const customConfigSchema = z.object({
+  parser: z.enum(['json', 'html_table']),
+  url_template: z.string().trim().min(8).max(1000),
+  method: z.enum(['GET', 'POST']).optional().default('GET'),
+  headers: z.record(z.string().max(120), z.string().max(2000)).optional(),
+  body_template: z.string().max(4000).optional(),
+  items_path: z.string().max(200).optional(),
+  rank_field: z.string().max(120).optional(),
+  name_field: z.string().max(120).optional(),
+  score_field: z.string().max(120).optional(),
+  id_field: z.string().max(120).optional(),
+  team_field: z.string().max(120).optional(),
+  rank_col: z.coerce.number().int().min(0).max(30).optional(),
+  name_col: z.coerce.number().int().min(1).max(30).optional(),
+  score_col: z.coerce.number().int().min(1).max(30).optional(),
+  team_col: z.coerce.number().int().min(0).max(30).optional(),
+  max_items: z.coerce.number().int().min(1).max(500).optional().default(100),
+});
+
+const createSourceSchema = z.object({
+  source_key: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9][a-z0-9_-]{1,35}$/, '标识仅支持小写字母、数字、下划线和连字符（2~36位）'),
+  name: z.string().trim().min(1).max(60),
+  board_mode: z.enum(['monthly', 'total']).default('monthly'),
+  site_url: z.string().trim().max(500).optional().default(''),
+  vendor_id: z.coerce.number().int().positive().nullable().optional().default(null),
+  interval_seconds: z.coerce.number().int().min(60).max(86400).optional().default(120),
+  lookback_months: z.coerce.number().int().min(0).max(3).optional().default(1),
+  min_delta_notify: z.coerce.number().int().min(1).max(1_000_000).optional().default(1),
+  enabled: z.boolean().optional().default(true),
+  custom_config: customConfigSchema,
 });
 
 const channelFilterSchema = z
@@ -141,7 +155,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
 
     const [settings, sources, statRow, periodRows] = await Promise.all([
       isAdmin ? getSrcRankSettings() : Promise.resolve(null),
-      listSrcRankSources(),
+      listSrcRankSources(isAdmin),
       db
         .prepare(
           `SELECT
@@ -226,59 +240,177 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     };
   });
 
-  app.get('/api/src-rank/sources', { preHandler: requireAuth }, async (_req, reply) => {
+  app.get('/api/src-rank/sources', { preHandler: requireAuth }, async (req, reply) => {
     reply.header('Cache-Control', 'private, no-store');
+    const isAdmin = (req as any).user?.role === 'admin';
     const [sources, vendors] = await Promise.all([
-      listSrcRankSources(),
+      listSrcRankSources(isAdmin),
       db.prepare('SELECT id,name FROM vendors ORDER BY name ASC, id ASC').all(),
     ]);
     return { sources, vendors };
   });
 
-  app.put('/api/src-rank/sources/:sourceKey', { preHandler: requireAdmin }, async (req, reply) => {
-    const sourceKey = String((req.params as any).sourceKey || '').trim();
-    if (!SRC_RANK_ADAPTER_MAP.has(sourceKey)) {
-      return reply.code(404).send({ error: '未知的 SRC 监控源' });
-    }
+  /** Preview-test a custom SRC config before saving */
+  app.post('/api/src-rank/sources/test-custom', { preHandler: requireAdmin }, async (req, reply) => {
     const body = z
       .object({
-        enabled: z.boolean().optional(),
-        interval_seconds: z.coerce.number().int().min(60).max(86400).optional(),
-        lookback_months: z.coerce.number().int().min(0).max(3).optional(),
-        min_delta_notify: z.coerce.number().int().min(1).max(1_000_000).optional(),
-        vendor_id: z.coerce.number().int().positive().nullable().optional(),
+        source_key: z.string().trim().max(40).optional().default('preview'),
+        board_mode: z.enum(['monthly', 'total']).optional().default('monthly'),
+        period: z.string().trim().max(20).optional().default(''),
+        custom_config: customConfigSchema,
       })
       .parse(req.body || {});
+    const period =
+      body.period || (body.board_mode === 'monthly' ? currentMonthlyPeriods(0)[0] : 'total');
+    try {
+      const res = await fetchCustomSourcePeriod(
+        body.source_key || 'preview',
+        body.custom_config as CustomSourceConfig,
+        period,
+      );
+      return {
+        ok: true,
+        period,
+        resolved_url: res.resolvedUrl,
+        total_parsed: res.entries.length,
+        preview: res.entries.slice(0, 10),
+        raw_preview: res.rawPreview,
+      };
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      const code = Number((err as any)?.statusCode) === 400 ? 400 : 502;
+      return reply.code(code).send({ error: `测试抓取失败：${msg}` });
+    }
+  });
 
+  /** Create a custom SRC monitoring source */
+  app.post('/api/src-rank/sources', { preHandler: requireAdmin }, async (req, reply) => {
+    const body = createSourceSchema.parse(req.body || {});
+    const samplePeriod = body.board_mode === 'monthly' ? currentMonthlyPeriods(0)[0] : 'total';
+    assertSafePublicUrl(
+      renderTemplate(body.custom_config.url_template, samplePeriod),
+      '排行榜接口 URL',
+    );
+    if (body.site_url) assertSafePublicUrl(body.site_url, '官方榜单网址');
+
+    const exists = await db
+      .prepare('SELECT source_key FROM src_rank_sources WHERE source_key=?')
+      .get(body.source_key);
+    if (exists) {
+      return reply.code(409).send({ error: `标识「${body.source_key}」已存在，请换一个唯一标识` });
+    }
+
+    const lookback = body.board_mode === 'monthly' ? body.lookback_months : 0;
+    await db
+      .prepare(
+        `INSERT INTO src_rank_sources(
+           source_key,name,vendor_id,board_mode,site_url,is_custom,config_json,
+           enabled,interval_seconds,lookback_months,min_delta_notify,next_check_at
+         ) VALUES(?,?,?,?,?,1,?,?,?,?,?,0)`,
+      )
+      .run(
+        body.source_key,
+        body.name,
+        body.vendor_id,
+        body.board_mode,
+        body.site_url || '',
+        JSON.stringify(body.custom_config),
+        body.enabled ? 1 : 0,
+        body.interval_seconds,
+        lookback,
+        body.min_delta_notify,
+      );
+
+    const sources = await listSrcRankSources(true);
+    return { source: sources.find((s) => s.source_key === body.source_key) };
+  });
+
+  app.put('/api/src-rank/sources/:sourceKey', { preHandler: requireAdmin }, async (req, reply) => {
+    const sourceKey = String((req.params as any).sourceKey || '').trim();
     const cur = (await db
       .prepare('SELECT * FROM src_rank_sources WHERE source_key=?')
       .get(sourceKey)) as any;
     if (!cur) return reply.code(404).send({ error: '监控源不存在' });
 
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(60).optional(),
+        board_mode: z.enum(['monthly', 'total']).optional(),
+        site_url: z.string().trim().max(500).optional(),
+        enabled: z.boolean().optional(),
+        interval_seconds: z.coerce.number().int().min(60).max(86400).optional(),
+        lookback_months: z.coerce.number().int().min(0).max(3).optional(),
+        min_delta_notify: z.coerce.number().int().min(1).max(1_000_000).optional(),
+        vendor_id: z.coerce.number().int().positive().nullable().optional(),
+        custom_config: customConfigSchema.optional(),
+      })
+      .parse(req.body || {});
+
+    const isCustom = Boolean(cur.is_custom);
+    const nextBoardMode = isCustom ? (body.board_mode ?? cur.board_mode) : cur.board_mode;
+    const nextName = isCustom ? (body.name ?? cur.name) : cur.name;
+    const nextSiteUrl = isCustom ? (body.site_url ?? cur.site_url) : cur.site_url;
+    let nextConfigJson = cur.config_json || '{}';
+
+    if (isCustom && body.custom_config) {
+      const samplePeriod = nextBoardMode === 'monthly' ? currentMonthlyPeriods(0)[0] : 'total';
+      assertSafePublicUrl(
+        renderTemplate(body.custom_config.url_template, samplePeriod),
+        '排行榜接口 URL',
+      );
+      nextConfigJson = JSON.stringify(body.custom_config);
+    }
+    if (isCustom && body.site_url) assertSafePublicUrl(body.site_url, '官方榜单网址');
+
     const enabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : cur.enabled;
     const interval = body.interval_seconds ?? Number(cur.interval_seconds);
     const lookback =
-      cur.board_mode === 'monthly' ? (body.lookback_months ?? Number(cur.lookback_months)) : 0;
+      nextBoardMode === 'monthly' ? (body.lookback_months ?? Number(cur.lookback_months)) : 0;
     const minDelta = body.min_delta_notify ?? Number(cur.min_delta_notify);
     const vendorId = body.vendor_id !== undefined ? body.vendor_id : cur.vendor_id;
 
     await db
       .prepare(
         `UPDATE src_rank_sources
-         SET enabled=?,interval_seconds=?,lookback_months=?,min_delta_notify=?,vendor_id=?,next_check_at=0,last_error=''
+         SET name=?,board_mode=?,site_url=?,config_json=?,enabled=?,interval_seconds=?,lookback_months=?,min_delta_notify=?,vendor_id=?,next_check_at=0,last_error=''
          WHERE source_key=?`,
       )
-      .run(enabled, interval, lookback, minDelta, vendorId, sourceKey);
+      .run(
+        nextName,
+        nextBoardMode,
+        nextSiteUrl,
+        nextConfigJson,
+        enabled,
+        interval,
+        lookback,
+        minDelta,
+        vendorId,
+        sourceKey,
+      );
 
-    const sources = await listSrcRankSources();
+    const sources = await listSrcRankSources(true);
     return { source: sources.find((s) => s.source_key === sourceKey) };
+  });
+
+  app.delete('/api/src-rank/sources/:sourceKey', { preHandler: requireAdmin }, async (req, reply) => {
+    const sourceKey = String((req.params as any).sourceKey || '').trim();
+    const cur = (await db
+      .prepare('SELECT source_key,is_custom FROM src_rank_sources WHERE source_key=?')
+      .get(sourceKey)) as any;
+    if (!cur) return reply.code(404).send({ error: '监控源不存在' });
+    if (!cur.is_custom) {
+      return reply.code(400).send({ error: '内置 SRC 监控源不可删除，可通过开关停用' });
+    }
+    await db.prepare('DELETE FROM src_rank_sources WHERE source_key=?').run(sourceKey);
+    return { ok: true };
   });
 
   app.post('/api/src-rank/sources/:sourceKey/check', { preHandler: requireAdmin }, async (req, reply) => {
     const sourceKey = String((req.params as any).sourceKey || '').trim();
-    if (!SRC_RANK_ADAPTER_MAP.has(sourceKey)) {
-      return reply.code(404).send({ error: '未知的 SRC 监控源' });
-    }
+    const cur = await db
+      .prepare('SELECT source_key FROM src_rank_sources WHERE source_key=?')
+      .get(sourceKey);
+    if (!cur) return reply.code(404).send({ error: '监控源不存在' });
     const result = await checkSrcRankSource(sourceKey, { notify: true });
     return { ok: true, result };
   });
@@ -302,7 +434,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
 
   app.post('/api/src-rank/channels', { preHandler: requireAdmin }, async (req) => {
     const body = createChannelSchema.parse(req.body || {});
-    const webhookUrl = assertSafeWebhookUrl(body.webhook_url);
+    const webhookUrl = assertSafePublicUrl(body.webhook_url, 'Webhook URL');
     const now = new Date().toISOString();
     const row = await db
       .prepare(
@@ -327,7 +459,9 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     const cur = (await db.prepare('SELECT * FROM src_rank_channels WHERE id=?').get(id)) as any;
     if (!cur) return reply.code(404).send({ error: '通知渠道不存在' });
     const body = updateChannelSchema.parse(req.body || {});
-    const webhookUrl = body.webhook_url ? assertSafeWebhookUrl(body.webhook_url) : cur.webhook_url;
+    const webhookUrl = body.webhook_url
+      ? assertSafePublicUrl(body.webhook_url, 'Webhook URL')
+      : cur.webhook_url;
     const secret = body.clear_secret
       ? ''
       : body.secret !== undefined && body.secret !== ''

@@ -8,6 +8,27 @@ export interface RankEntry {
 
 export type BoardMode = 'monthly' | 'total';
 
+export interface CustomSourceConfig {
+  parser: 'json' | 'html_table';
+  url_template: string;
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body_template?: string;
+  // JSON parser options
+  items_path?: string;
+  rank_field?: string;
+  name_field?: string;
+  score_field?: string;
+  id_field?: string;
+  team_field?: string;
+  // HTML table parser options (1-based column index)
+  rank_col?: number;
+  name_col?: number;
+  score_col?: number;
+  team_col?: number;
+  max_items?: number;
+}
+
 export interface SrcRankAdapter {
   sourceKey: string;
   name: string;
@@ -24,6 +45,8 @@ export interface SrcRankSourceRow {
   vendor_name?: string | null;
   board_mode: BoardMode;
   site_url: string;
+  is_custom: boolean;
+  custom_config: CustomSourceConfig | null;
   enabled: boolean;
   interval_seconds: number;
   lookback_months: number;

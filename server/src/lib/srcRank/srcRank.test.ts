@@ -8,7 +8,65 @@ import {
   formatBoardPeriodLabel,
   matchesChannelFilter,
 } from './notifier';
+import {
+  assertSafePublicUrl,
+  parseCustomHtmlTablePayload,
+  parseCustomJsonPayload,
+  renderTemplate,
+} from './customAdapter';
 import type { SrcRankChannelRow } from './types';
+
+test('customAdapter renders period templates, parses JSON/HTML, and blocks private URLs', () => {
+  assert.equal(
+    renderTemplate('https://src.example.com/rank?y={year}&m={month}&mm={month2}&end={year}-{month2}-{lastDay}', '2026-02'),
+    'https://src.example.com/rank?y=2026&m=2&mm=02&end=2026-02-28',
+  );
+  assert.throws(() => assertSafePublicUrl('http://127.0.0.1:3100/api/health'), /不允许指向本机或内网/);
+  assert.throws(() => assertSafePublicUrl('http://169.254.169.254/latest'), /不允许指向本机或内网/);
+
+  const jsonEntries = parseCustomJsonPayload(
+    'demo',
+    JSON.stringify({
+      data: {
+        list: [
+          { uid: 101, nick: 'Secx', pts: '3,402', pos: 11, team: { name: 'RedTeam' } },
+          { uid: 102, nick: 'Alice', pts: 1500, pos: 12 },
+        ],
+      },
+    }),
+    {
+      parser: 'json',
+      url_template: 'https://src.example.com/api',
+      items_path: 'data.list',
+      id_field: 'uid',
+      name_field: 'nick',
+      score_field: 'pts',
+      rank_field: 'pos',
+      team_field: 'team.name',
+    },
+  );
+  assert.equal(jsonEntries.length, 2);
+  assert.equal(jsonEntries[0].userKey, 'demo:101');
+  assert.equal(jsonEntries[0].score, 3402);
+  assert.equal(jsonEntries[0].teamName, 'RedTeam');
+
+  const htmlEntries = parseCustomHtmlTablePayload(
+    'demo_html',
+    '<table><tr><th>排名</th><th>昵称</th><th>团队</th><th>积分</th></tr><tr><td>1</td><td>Zhou</td><td>PolyU</td><td>10,000</td></tr></table>',
+    {
+      parser: 'html_table',
+      url_template: 'https://src.example.com/rank',
+      rank_col: 1,
+      name_col: 2,
+      team_col: 3,
+      score_col: 4,
+    },
+  );
+  assert.equal(htmlEntries.length, 1);
+  assert.equal(htmlEntries[0].displayName, 'Zhou');
+  assert.equal(htmlEntries[0].score, 10000);
+  assert.equal(htmlEntries[0].teamName, 'PolyU');
+});
 
 test('currentMonthlyPeriods crosses year boundary cleanly in Beijing time', () => {
   // 2027-01-01 00:30 CST = 2026-12-31 16:30 UTC

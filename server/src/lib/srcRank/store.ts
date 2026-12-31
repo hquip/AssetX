@@ -4,10 +4,13 @@ import {
   SRC_RANK_ADAPTERS,
   currentMonthlyPeriods,
 } from './adapters';
+import { fetchCustomSourcePeriod } from './customAdapter';
 import { dispatchChannelNotification, matchesChannelFilter } from './notifier';
 import { computeRankDiff } from './diff';
 import type {
   ChannelFilter,
+  CustomSourceConfig,
+  RankEntry,
   SrcRankChannelRow,
   SrcRankEventRow,
   SrcRankSettings,
@@ -34,6 +37,8 @@ export async function initSrcRankWatch(): Promise<void> {
     vendor_id BIGINT REFERENCES vendors(id) ON DELETE SET NULL,
     board_mode TEXT NOT NULL DEFAULT 'monthly',
     site_url TEXT NOT NULL DEFAULT '',
+    is_custom INTEGER NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL DEFAULT '{}',
     enabled INTEGER NOT NULL DEFAULT 1,
     interval_seconds INTEGER NOT NULL DEFAULT 120,
     lookback_months INTEGER NOT NULL DEFAULT 1,
@@ -44,6 +49,14 @@ export async function initSrcRankWatch(): Promise<void> {
     failure_streak INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT ''
   )`);
+  // Seamless migration for existing installations created before custom sources
+  await db.exec(
+    `ALTER TABLE src_rank_sources ADD COLUMN IF NOT EXISTS is_custom INTEGER NOT NULL DEFAULT 0`,
+  );
+  await db.exec(
+    `ALTER TABLE src_rank_sources ADD COLUMN IF NOT EXISTS config_json TEXT NOT NULL DEFAULT '{}'`,
+  );
+
   await db.exec(`CREATE TABLE IF NOT EXISTS src_rank_snapshots (
     source_key TEXT NOT NULL REFERENCES src_rank_sources(source_key) ON DELETE CASCADE,
     board_period TEXT NOT NULL,
@@ -99,7 +112,6 @@ export async function initSrcRankWatch(): Promise<void> {
     )
     .run(now);
 
-  // Seed adapters and best-effort bind matching vendors by keyword
   const vendors = (await db.prepare('SELECT id,name FROM vendors').all()) as Array<{
     id: number;
     name: string;
@@ -110,8 +122,8 @@ export async function initSrcRankWatch(): Promise<void> {
     );
     await db
       .prepare(
-        `INSERT INTO src_rank_sources(source_key,name,vendor_id,board_mode,site_url,enabled,interval_seconds,lookback_months,min_delta_notify)
-         VALUES(?,?,?,?,?,1,120,?,1)
+        `INSERT INTO src_rank_sources(source_key,name,vendor_id,board_mode,site_url,is_custom,config_json,enabled,interval_seconds,lookback_months,min_delta_notify)
+         VALUES(?,?,?,?,?,0,'{}',1,120,?,1)
          ON CONFLICT(source_key) DO NOTHING`,
       )
       .run(
@@ -155,26 +167,56 @@ export async function touchSrcRankHeartbeat(error = ''): Promise<void> {
     .run(new Date().toISOString(), error.slice(0, 500));
 }
 
-export async function listSrcRankSources(): Promise<SrcRankSourceRow[]> {
+export function parseSourceRow(r: any): SrcRankSourceRow {
+  let customConfig: CustomSourceConfig | null = null;
+  if (r.is_custom) {
+    try {
+      const parsed = r.config_json ? JSON.parse(r.config_json) : null;
+      if (parsed && parsed.url_template) customConfig = parsed as CustomSourceConfig;
+    } catch {
+      customConfig = null;
+    }
+  }
+  return {
+    source_key: String(r.source_key),
+    name: String(r.name),
+    vendor_id: r.vendor_id == null ? null : Number(r.vendor_id),
+    vendor_name: r.vendor_name ?? null,
+    board_mode: r.board_mode === 'total' ? 'total' : 'monthly',
+    site_url: String(r.site_url || ''),
+    is_custom: Boolean(r.is_custom),
+    custom_config: customConfig,
+    enabled: Boolean(r.enabled),
+    interval_seconds: Number(r.interval_seconds),
+    lookback_months: Number(r.lookback_months),
+    min_delta_notify: Number(r.min_delta_notify),
+    last_checked_at: r.last_checked_at || null,
+    last_ok_at: r.last_ok_at || null,
+    next_check_at: Number(r.next_check_at),
+    failure_streak: Number(r.failure_streak),
+    last_error: String(r.last_error || ''),
+    snapshot_count: Number(r.snapshot_count || 0),
+  };
+}
+
+export async function listSrcRankSources(includeCustomConfig = false): Promise<SrcRankSourceRow[]> {
   const rows = (await db
     .prepare(
       `SELECT s.*, v.name AS vendor_name,
         (SELECT COUNT(*) FROM src_rank_snapshots sn WHERE sn.source_key=s.source_key) AS snapshot_count
        FROM src_rank_sources s
        LEFT JOIN vendors v ON v.id=s.vendor_id
-       ORDER BY s.enabled DESC, s.source_key ASC`,
+       ORDER BY s.is_custom DESC, s.enabled DESC, s.source_key ASC`,
     )
     .all()) as any[];
-  return rows.map((r) => ({
-    ...r,
-    enabled: Boolean(r.enabled),
-    interval_seconds: Number(r.interval_seconds),
-    lookback_months: Number(r.lookback_months),
-    min_delta_notify: Number(r.min_delta_notify),
-    next_check_at: Number(r.next_check_at),
-    failure_streak: Number(r.failure_streak),
-    snapshot_count: Number(r.snapshot_count || 0),
-  }));
+  return rows.map((r) => {
+    const parsed = parseSourceRow(r);
+    if (!includeCustomConfig) {
+      // Hide custom headers/secrets from non-admin read responses
+      return { ...parsed, custom_config: null };
+    }
+    return parsed;
+  });
 }
 
 export async function listSrcRankChannels(): Promise<SrcRankChannelRow[]> {
@@ -220,12 +262,15 @@ export async function checkSrcRankSource(
   sourceKey: string,
   options: { notify?: boolean; signal?: AbortSignal } = {},
 ): Promise<CheckSourceSummary> {
-  const adapter = SRC_RANK_ADAPTER_MAP.get(sourceKey);
-  if (!adapter) throw new Error(`unknown_source:${sourceKey}`);
-  const sourceRow = (await db
+  const rawRow = (await db
     .prepare('SELECT * FROM src_rank_sources WHERE source_key=?')
     .get(sourceKey)) as any;
-  if (!sourceRow) throw new Error(`source_not_found:${sourceKey}`);
+  if (!rawRow) throw new Error(`source_not_found:${sourceKey}`);
+  const sourceRow = parseSourceRow(rawRow);
+  const builtinAdapter = SRC_RANK_ADAPTER_MAP.get(sourceKey);
+  if (!builtinAdapter && !sourceRow.custom_config) {
+    throw new Error(`missing_adapter_or_custom_config:${sourceKey}`);
+  }
 
   const periods =
     sourceRow.board_mode === 'monthly'
@@ -233,9 +278,7 @@ export async function checkSrcRankSource(
       : ['total'];
 
   const notify = options.notify !== false;
-  const channels = notify
-    ? (await listSrcRankChannels()).filter((c) => c.enabled)
-    : [];
+  const channels = notify ? (await listSrcRankChannels()).filter((c) => c.enabled) : [];
 
   const summary: CheckSourceSummary = { source_key: sourceKey, periods: [], notified: 0 };
   let anySuccess = false;
@@ -243,9 +286,20 @@ export async function checkSrcRankSource(
 
   for (const period of periods) {
     try {
-      const entries = await adapter.fetchPeriod(period, options.signal);
+      let entries: RankEntry[];
+      if (sourceRow.is_custom && sourceRow.custom_config) {
+        const res = await fetchCustomSourcePeriod(
+          sourceKey,
+          sourceRow.custom_config,
+          period,
+          options.signal,
+        );
+        entries = res.entries;
+      } else {
+        entries = await builtinAdapter!.fetchPeriod(period, options.signal);
+      }
+
       if (entries.length === 0) {
-        // Empty board (e.g., new month just started with 0 ranked users) — do not overwrite baseline
         summary.periods.push({ period, fetched: 0, baseline: false, events: 0 });
         anySuccess = true;
         continue;

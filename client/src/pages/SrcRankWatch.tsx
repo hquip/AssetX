@@ -6,12 +6,15 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  FlaskConical,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
   Send,
   Trash2,
   Trophy,
+  X,
 } from 'lucide-react';
 import { api, errorMessage, isAbortError, qs } from '../api';
 import { useAuth } from '../auth';
@@ -35,6 +38,25 @@ type Settings = {
   updated_at: string;
 };
 
+type CustomSourceConfig = {
+  parser: 'json' | 'html_table';
+  url_template: string;
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body_template?: string;
+  items_path?: string;
+  rank_field?: string;
+  name_field?: string;
+  score_field?: string;
+  id_field?: string;
+  team_field?: string;
+  rank_col?: number;
+  name_col?: number;
+  score_col?: number;
+  team_col?: number;
+  max_items?: number;
+};
+
 type SourceItem = {
   source_key: string;
   name: string;
@@ -42,6 +64,8 @@ type SourceItem = {
   vendor_name?: string | null;
   board_mode: 'monthly' | 'total';
   site_url: string;
+  is_custom: boolean;
+  custom_config: CustomSourceConfig | null;
   enabled: boolean;
   interval_seconds: number;
   lookback_months: number;
@@ -120,6 +144,76 @@ type SnapshotsResponse = {
   size: number;
 };
 
+type CustomFormState = {
+  editingKey: string | null;
+  source_key: string;
+  name: string;
+  board_mode: 'monthly' | 'total';
+  site_url: string;
+  vendor_id: string;
+  interval_seconds: number;
+  lookback_months: number;
+  min_delta_notify: number;
+  parser: 'json' | 'html_table';
+  url_template: string;
+  method: 'GET' | 'POST';
+  headers_text: string;
+  body_template: string;
+  items_path: string;
+  rank_field: string;
+  name_field: string;
+  score_field: string;
+  id_field: string;
+  team_field: string;
+  rank_col: number;
+  name_col: number;
+  score_col: number;
+  team_col: number;
+  max_items: number;
+};
+
+type TestPreviewResult = {
+  period: string;
+  resolved_url: string;
+  total_parsed: number;
+  preview: Array<{
+    userKey: string;
+    displayName: string;
+    rank: number;
+    score: number;
+    teamName?: string;
+  }>;
+  raw_preview: string;
+};
+
+const EMPTY_CUSTOM_FORM: CustomFormState = {
+  editingKey: null,
+  source_key: '',
+  name: '',
+  board_mode: 'monthly',
+  site_url: '',
+  vendor_id: '',
+  interval_seconds: 120,
+  lookback_months: 1,
+  min_delta_notify: 1,
+  parser: 'json',
+  url_template: '',
+  method: 'GET',
+  headers_text: '',
+  body_template: '',
+  items_path: 'data.result',
+  rank_field: 'rank',
+  name_field: 'nickname',
+  score_field: 'score',
+  id_field: '',
+  team_field: '',
+  rank_col: 1,
+  name_col: 2,
+  score_col: 3,
+  team_col: 0,
+  max_items: 100,
+};
+
 const CHANNEL_LABELS: Record<ChannelItem['channel_type'], string> = {
   feishu: '飞书机器人卡片',
   wecom: '企业微信机器人',
@@ -136,6 +230,57 @@ function fmtPeriod(p: string) {
 
 function fmtNum(n: number) {
   return Number.isInteger(n) ? n.toLocaleString() : Number(n.toFixed(2)).toLocaleString();
+}
+
+function parseHeadersText(text: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf(':');
+    if (idx <= 0) continue;
+    const k = trimmed.slice(0, idx).trim();
+    const v = trimmed.slice(idx + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function headersToText(headers?: Record<string, string>): string {
+  if (!headers) return '';
+  return Object.entries(headers)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\n');
+}
+
+function buildCustomConfig(f: CustomFormState): CustomSourceConfig {
+  const headers = parseHeadersText(f.headers_text);
+  const base: CustomSourceConfig = {
+    parser: f.parser,
+    url_template: f.url_template.trim(),
+    method: f.method,
+    headers,
+    body_template: f.method === 'POST' && f.body_template.trim() ? f.body_template : undefined,
+    max_items: Number(f.max_items) || 100,
+  };
+  if (f.parser === 'json') {
+    return {
+      ...base,
+      items_path: f.items_path.trim(),
+      rank_field: f.rank_field.trim(),
+      name_field: f.name_field.trim() || 'nickname',
+      score_field: f.score_field.trim() || 'score',
+      id_field: f.id_field.trim(),
+      team_field: f.team_field.trim(),
+    };
+  }
+  return {
+    ...base,
+    rank_col: Number(f.rank_col) || 0,
+    name_col: Number(f.name_col) || 2,
+    score_col: Number(f.score_col) || 3,
+    team_col: Number(f.team_col) || 0,
+  };
 }
 
 export default function SrcRankWatch() {
@@ -169,6 +314,13 @@ export default function SrcRankWatch() {
   const [checkingKey, setCheckingKey] = useState('');
   const [savingKey, setSavingKey] = useState('');
   const [testingId, setTestingId] = useState<number | null>(null);
+
+  // Custom SRC form state
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customForm, setCustomForm] = useState<CustomFormState>(EMPTY_CUSTOM_FORM);
+  const [customTesting, setCustomTesting] = useState(false);
+  const [customSaving, setCustomSaving] = useState(false);
+  const [customPreview, setCustomPreview] = useState<TestPreviewResult | null>(null);
 
   // New channel form
   const [newChName, setNewChName] = useState('SRC 榜单通知');
@@ -314,6 +466,133 @@ export default function SrcRankWatch() {
     }
   }
 
+  async function deleteCustomSource(src: SourceItem) {
+    if (!window.confirm(`确定删除自定义监控源「${src.name}」及其所有快照和变动记录？`)) return;
+    setError('');
+    setNotice('');
+    try {
+      await api(`/api/src-rank/sources/${src.source_key}`, { method: 'DELETE' });
+      setNotice(`已删除自定义监控源「${src.name}」。`);
+      setVersion((v) => v + 1);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  function openNewCustomForm() {
+    setCustomForm(EMPTY_CUSTOM_FORM);
+    setCustomPreview(null);
+    setCustomOpen(true);
+  }
+
+  function openEditCustomForm(src: SourceItem) {
+    const cfg = src.custom_config;
+    setCustomForm({
+      editingKey: src.source_key,
+      source_key: src.source_key,
+      name: src.name,
+      board_mode: src.board_mode,
+      site_url: src.site_url || '',
+      vendor_id: src.vendor_id ? String(src.vendor_id) : '',
+      interval_seconds: src.interval_seconds,
+      lookback_months: src.lookback_months,
+      min_delta_notify: src.min_delta_notify,
+      parser: cfg?.parser || 'json',
+      url_template: cfg?.url_template || '',
+      method: cfg?.method || 'GET',
+      headers_text: headersToText(cfg?.headers),
+      body_template: cfg?.body_template || '',
+      items_path: cfg?.items_path ?? '',
+      rank_field: cfg?.rank_field ?? '',
+      name_field: cfg?.name_field ?? 'nickname',
+      score_field: cfg?.score_field ?? 'score',
+      id_field: cfg?.id_field ?? '',
+      team_field: cfg?.team_field ?? '',
+      rank_col: cfg?.rank_col ?? 1,
+      name_col: cfg?.name_col ?? 2,
+      score_col: cfg?.score_col ?? 3,
+      team_col: cfg?.team_col ?? 0,
+      max_items: cfg?.max_items ?? 100,
+    });
+    setCustomPreview(null);
+    setCustomOpen(true);
+  }
+
+  async function testCustomSource() {
+    if (!customForm.url_template.trim()) {
+      setError('请先填写排行榜接口 URL 模板。');
+      return;
+    }
+    setCustomTesting(true);
+    setError('');
+    setCustomPreview(null);
+    try {
+      const res = await api<TestPreviewResult>('/api/src-rank/sources/test-custom', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_key: customForm.source_key.trim() || 'preview',
+          board_mode: customForm.board_mode,
+          custom_config: buildCustomConfig(customForm),
+        }),
+      });
+      setCustomPreview(res);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setCustomTesting(false);
+    }
+  }
+
+  async function saveCustomSource() {
+    if (!customForm.name.trim() || !customForm.url_template.trim()) {
+      setError('请填写平台名称和排行榜接口 URL。');
+      return;
+    }
+    if (!customForm.editingKey && !customForm.source_key.trim()) {
+      setError('请填写唯一标识（例如 meituan、oppo、sf）。');
+      return;
+    }
+    setCustomSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      const payload = {
+        name: customForm.name.trim(),
+        board_mode: customForm.board_mode,
+        site_url: customForm.site_url.trim(),
+        vendor_id: customForm.vendor_id ? Number(customForm.vendor_id) : null,
+        interval_seconds: Number(customForm.interval_seconds) || 120,
+        lookback_months: customForm.board_mode === 'monthly' ? Number(customForm.lookback_months) : 0,
+        min_delta_notify: Number(customForm.min_delta_notify) || 1,
+        custom_config: buildCustomConfig(customForm),
+      };
+      if (customForm.editingKey) {
+        await api(`/api/src-rank/sources/${customForm.editingKey}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setNotice(`自定义监控源「${payload.name}」已更新。`);
+      } else {
+        await api('/api/src-rank/sources', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...payload,
+            source_key: customForm.source_key.trim().toLowerCase(),
+            enabled: true,
+          }),
+        });
+        setNotice(`已新增自定义 SRC 监控源「${payload.name}」，后台将自动建基线并开始巡检。`);
+      }
+      setCustomOpen(false);
+      setCustomPreview(null);
+      setVersion((v) => v + 1);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setCustomSaving(false);
+    }
+  }
+
   async function checkSourceNow(sourceKey: string, name: string) {
     setCheckingKey(sourceKey);
     setError('');
@@ -435,7 +714,7 @@ export default function SrcRankWatch() {
     <div className="min-w-0 space-y-5 [&_select]:max-w-full [&_input]:max-w-full">
       <PageHeader
         title="SRC 排行榜监控"
-        desc="持续巡检主流 SRC 月榜与总榜（默认同时跟踪当月与上月补发），捕捉积分上涨与名次跃升并实时推送"
+        desc="持续巡检主流与自定义 SRC 月榜及总榜（默认同时跟踪当月与上月补发），捕捉积分上涨与名次跃升并实时推送"
         actions={
           <Btn onClick={() => setVersion((v) => v + 1)}>
             <RefreshCw size={14} />
@@ -497,9 +776,7 @@ export default function SrcRankWatch() {
                   : '巡检已启用 · 等待后台心跳'
                 : '后台巡检已暂停'}
             </span>
-            <span className="text-slate-400">
-              最近心跳：{fmtTime(heartbeat)}
-            </span>
+            <span className="text-slate-400">最近心跳：{fmtTime(heartbeat)}</span>
           </div>
           <Btn
             variant={eventsData.settings.enabled ? 'ghost' : 'primary'}
@@ -642,9 +919,7 @@ export default function SrcRankWatch() {
                           </strong>
                         </span>
                         <span>发现于 {fmtTime(ev.detected_at)}</span>
-                        {ev.notified_at && (
-                          <span className="text-emerald-600">已推送</span>
-                        )}
+                        {ev.notified_at && <span className="text-emerald-600">已推送</span>}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
@@ -811,9 +1086,362 @@ export default function SrcRankWatch() {
         {/* TAB 3: ADMIN CONFIG & NOTIFICATION CHANNELS */}
         {tab === 'config' && isAdmin && (
           <div className="space-y-6">
-            {/* Sources table */}
+            {/* Sources header + custom form */}
             <div className="space-y-3">
-              <div className="text-sm font-semibold text-slate-800">1. SRC 榜单监控源</div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-slate-800">
+                  1. SRC 榜单监控源（内置 10 家 + 支持自定义扩展）
+                </div>
+                <Btn
+                  variant="primary"
+                  onClick={() => (customOpen ? setCustomOpen(false) : openNewCustomForm())}
+                >
+                  {customOpen ? <X size={14} /> : <Plus size={14} />}
+                  {customOpen ? '收起表单' : '新增自定义 SRC'}
+                </Btn>
+              </div>
+
+              {customOpen && (
+                <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/30 p-4">
+                  <div className="text-xs font-semibold text-slate-800">
+                    {customForm.editingKey
+                      ? `编辑自定义监控源：${customForm.editingKey}`
+                      : '新增自定义 SRC 监控源（支持任意公开 JSON API 或 HTML 表格）'}
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="space-y-1 text-xs text-slate-600">
+                      <div>平台名称 *</div>
+                      <Field
+                        value={customForm.name}
+                        onChange={(e) => setCustomForm({ ...customForm, name: e.target.value })}
+                        placeholder="例如：美团 / 顺丰 / OPPO"
+                      />
+                    </label>
+                    <label className="space-y-1 text-xs text-slate-600">
+                      <div>唯一标识（英文/数字）*</div>
+                      <Field
+                        disabled={Boolean(customForm.editingKey)}
+                        value={customForm.source_key}
+                        onChange={(e) =>
+                          setCustomForm({
+                            ...customForm,
+                            source_key: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''),
+                          })
+                        }
+                        placeholder="例如：meituan"
+                      />
+                    </label>
+                    <label className="space-y-1 text-xs text-slate-600">
+                      <div>榜单模式</div>
+                      <Select
+                        value={customForm.board_mode}
+                        onChange={(e) =>
+                          setCustomForm({
+                            ...customForm,
+                            board_mode: e.target.value as 'monthly' | 'total',
+                          })
+                        }
+                      >
+                        <option value="monthly">月榜（支持当月+上月）</option>
+                        <option value="total">实时总榜</option>
+                      </Select>
+                    </label>
+                    <label className="space-y-1 text-xs text-slate-600">
+                      <div>解析方式</div>
+                      <Select
+                        value={customForm.parser}
+                        onChange={(e) =>
+                          setCustomForm({
+                            ...customForm,
+                            parser: e.target.value as 'json' | 'html_table',
+                          })
+                        }
+                      >
+                        <option value="json">JSON 接口（推荐）</option>
+                        <option value="html_table">HTML 表格（&lt;tr&gt;/&lt;td&gt;）</option>
+                      </Select>
+                    </label>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <label className="space-y-1 text-xs text-slate-600 sm:col-span-2">
+                      <div>
+                        排行榜接口 URL *（可用占位符：<code>{'{year}'}</code> <code>{'{month}'}</code>{' '}
+                        <code>{'{month2}'}</code> <code>{'{lastDay}'}</code>）
+                      </div>
+                      <Field
+                        value={customForm.url_template}
+                        onChange={(e) =>
+                          setCustomForm({ ...customForm, url_template: e.target.value })
+                        }
+                        placeholder="https://sec.example.com/api/rank?year={year}&month={month}"
+                      />
+                    </label>
+                    <label className="space-y-1 text-xs text-slate-600">
+                      <div>请求方式</div>
+                      <Select
+                        value={customForm.method}
+                        onChange={(e) =>
+                          setCustomForm({
+                            ...customForm,
+                            method: e.target.value as 'GET' | 'POST',
+                          })
+                        }
+                      >
+                        <option value="GET">GET</option>
+                        <option value="POST">POST</option>
+                      </Select>
+                    </label>
+                  </div>
+
+                  {customForm.parser === 'json' ? (
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>列表路径（点号分隔，根数组留空）</div>
+                        <Field
+                          value={customForm.items_path}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, items_path: e.target.value })
+                          }
+                          placeholder="例如：data.result 或 retdata.rank"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>昵称字段 *</div>
+                        <Field
+                          value={customForm.name_field}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, name_field: e.target.value })
+                          }
+                          placeholder="例如：nickname / nick_name"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>积分字段 *</div>
+                        <Field
+                          value={customForm.score_field}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, score_field: e.target.value })
+                          }
+                          placeholder="例如：sumScore / score / contribute"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>名次字段（留空按数组顺序）</div>
+                        <Field
+                          value={customForm.rank_field}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, rank_field: e.target.value })
+                          }
+                          placeholder="例如：rank"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>稳定用户 ID 字段（可选，防改名误报）</div>
+                        <Field
+                          value={customForm.id_field}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, id_field: e.target.value })
+                          }
+                          placeholder="例如：uid / userId / hash"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>团队字段（可选，支持 team.name）</div>
+                        <Field
+                          value={customForm.team_field}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, team_field: e.target.value })
+                          }
+                          placeholder="例如：teamName / team.name"
+                        />
+                      </label>
+                    </div>
+                  ) : (
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>名次列号（1 开始，0 表示按行序）</div>
+                        <Field
+                          type="number"
+                          min={0}
+                          max={30}
+                          value={customForm.rank_col}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, rank_col: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>昵称列号（1 开始）*</div>
+                        <Field
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={customForm.name_col}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, name_col: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>积分列号（1 开始）*</div>
+                        <Field
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={customForm.score_col}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, score_col: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>团队列号（可选，0 为无）</div>
+                        <Field
+                          type="number"
+                          min={0}
+                          max={30}
+                          value={customForm.team_col}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, team_col: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="space-y-1 text-xs text-slate-600">
+                      <div>自定义请求头（可选，每行 Key: Value，如 Referer / Cookie）</div>
+                      <textarea
+                        rows={2}
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 outline-none focus:border-accent"
+                        value={customForm.headers_text}
+                        onChange={(e) =>
+                          setCustomForm({ ...customForm, headers_text: e.target.value })
+                        }
+                        placeholder={'Referer: https://sec.example.com/\nX-Requested-With: XMLHttpRequest'}
+                      />
+                    </label>
+                    {customForm.method === 'POST' ? (
+                      <label className="space-y-1 text-xs text-slate-600">
+                        <div>POST 请求体模板（支持占位符）</div>
+                        <textarea
+                          rows={2}
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 outline-none focus:border-accent"
+                          value={customForm.body_template}
+                          onChange={(e) =>
+                            setCustomForm({ ...customForm, body_template: e.target.value })
+                          }
+                          placeholder='{"year":{year},"month":{month},"page":1,"size":50}'
+                        />
+                      </label>
+                    ) : (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="space-y-1 text-xs text-slate-600">
+                          <div>官方榜单页面网址（可选）</div>
+                          <Field
+                            value={customForm.site_url}
+                            onChange={(e) =>
+                              setCustomForm({ ...customForm, site_url: e.target.value })
+                            }
+                            placeholder="https://sec.example.com/rank"
+                          />
+                        </label>
+                        <label className="space-y-1 text-xs text-slate-600">
+                          <div>关联 AssetX 厂商（可选）</div>
+                          <Select
+                            value={customForm.vendor_id}
+                            onChange={(e) =>
+                              setCustomForm({ ...customForm, vendor_id: e.target.value })
+                            }
+                          >
+                            <option value="">不关联</option>
+                            {vendors.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.name}
+                              </option>
+                            ))}
+                          </Select>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Btn disabled={customTesting} onClick={() => void testCustomSource()}>
+                      <FlaskConical size={14} />
+                      {customTesting ? '测试抓取中…' : '测试抓取预览'}
+                    </Btn>
+                    <Btn
+                      variant="primary"
+                      disabled={customSaving}
+                      onClick={() => void saveCustomSource()}
+                    >
+                      <Plus size={14} />
+                      {customSaving
+                        ? '保存中…'
+                        : customForm.editingKey
+                          ? '保存修改'
+                          : '保存并加入监控'}
+                    </Btn>
+                  </div>
+
+                  {customPreview && (
+                    <div className="space-y-2 rounded-xl border border-emerald-200 bg-white p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-700">
+                        <span className="font-medium">
+                          解析成功：周期 {fmtPeriod(customPreview.period)} 共提取{' '}
+                          {customPreview.total_parsed} 条（下方展示前 {customPreview.preview.length}{' '}
+                          条）
+                        </span>
+                        <span className="truncate text-[11px] text-slate-400">
+                          {customPreview.resolved_url}
+                        </span>
+                      </div>
+                      {customPreview.preview.length === 0 ? (
+                        <div className="space-y-1 text-amber-700">
+                          <div>未提取到有效条目，请检查列表路径或字段名/列号。原始响应前 300 字：</div>
+                          <pre className="overflow-auto rounded bg-slate-50 p-2 text-[11px] text-slate-600">
+                            {customPreview.raw_preview}
+                          </pre>
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="min-w-full divide-y divide-slate-100 text-left text-xs">
+                            <thead className="text-slate-400">
+                              <tr>
+                                <th className="py-1 pr-4">名次</th>
+                                <th className="py-1 pr-4">昵称</th>
+                                <th className="py-1 pr-4">积分</th>
+                                <th className="py-1 pr-4">团队</th>
+                                <th className="py-1">唯一 Key</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-50">
+                              {customPreview.preview.map((row) => (
+                                <tr key={row.userKey}>
+                                  <td className="py-1 pr-4 font-semibold tabular-nums">#{row.rank}</td>
+                                  <td className="py-1 pr-4 font-medium text-slate-800">
+                                    {row.displayName}
+                                  </td>
+                                  <td className="py-1 pr-4 font-semibold tabular-nums text-accent">
+                                    {fmtNum(row.score)}
+                                  </td>
+                                  <td className="py-1 pr-4 text-slate-500">{row.teamName || '—'}</td>
+                                  <td className="py-1 text-slate-400">{row.userKey}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="space-y-2.5">
                 {sources.map((src) => (
                   <div
@@ -831,6 +1459,11 @@ export default function SrcRankWatch() {
                           />
                           {src.name}
                         </label>
+                        {src.is_custom && (
+                          <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                            自定义
+                          </span>
+                        )}
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-500">
                           {src.board_mode === 'monthly' ? '月榜' : '实时总榜'}
                         </span>
@@ -838,13 +1471,25 @@ export default function SrcRankWatch() {
                           快照 {src.snapshot_count || 0} 条 · 最近成功 {fmtTime(src.last_ok_at)}
                         </span>
                       </div>
-                      <Btn
-                        disabled={checkingKey === src.source_key}
-                        onClick={() => void checkSourceNow(src.source_key, src.name)}
-                      >
-                        <Play size={13} />
-                        {checkingKey === src.source_key ? '抓取中…' : '立即抓取'}
-                      </Btn>
+                      <div className="flex items-center gap-1.5">
+                        <Btn
+                          disabled={checkingKey === src.source_key}
+                          onClick={() => void checkSourceNow(src.source_key, src.name)}
+                        >
+                          <Play size={13} />
+                          {checkingKey === src.source_key ? '抓取中…' : '立即抓取'}
+                        </Btn>
+                        {src.is_custom && (
+                          <>
+                            <Btn variant="ghost" onClick={() => openEditCustomForm(src)}>
+                              <Pencil size={13} />
+                            </Btn>
+                            <Btn variant="ghost" onClick={() => void deleteCustomSource(src)}>
+                              <Trash2 size={13} className="text-rose-500" />
+                            </Btn>
+                          </>
+                        )}
+                      </div>
                     </div>
                     <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500">
                       <label className="flex items-center gap-1.5">
