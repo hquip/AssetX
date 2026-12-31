@@ -3,6 +3,7 @@ import {
   SRC_RANK_ADAPTER_MAP,
   SRC_RANK_ADAPTERS,
   currentMonthlyPeriods,
+  currentQuarterlyPeriods,
 } from './adapters';
 import { fetchCustomSourcePeriod } from './customAdapter';
 import { dispatchChannelNotification, matchesChannelFilter } from './notifier';
@@ -34,6 +35,7 @@ export async function initSrcRankWatch(): Promise<void> {
   await db.exec(`CREATE TABLE IF NOT EXISTS src_rank_sources (
     source_key TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT 'domestic',
     vendor_id BIGINT REFERENCES vendors(id) ON DELETE SET NULL,
     board_mode TEXT NOT NULL DEFAULT 'monthly',
     site_url TEXT NOT NULL DEFAULT '',
@@ -59,6 +61,9 @@ export async function initSrcRankWatch(): Promise<void> {
   );
   await db.exec(
     `ALTER TABLE src_rank_sources ADD COLUMN IF NOT EXISTS max_rank_notify INTEGER NOT NULL DEFAULT 0`,
+  );
+  await db.exec(
+    `ALTER TABLE src_rank_sources ADD COLUMN IF NOT EXISTS region TEXT NOT NULL DEFAULT 'domestic'`,
   );
 
   await db.exec(`CREATE TABLE IF NOT EXISTS src_rank_snapshots (
@@ -126,13 +131,14 @@ export async function initSrcRankWatch(): Promise<void> {
     );
     await db
       .prepare(
-        `INSERT INTO src_rank_sources(source_key,name,vendor_id,board_mode,site_url,is_custom,config_json,enabled,interval_seconds,lookback_months,min_delta_notify)
-         VALUES(?,?,?,?,?,0,'{}',1,?,?,1)
+        `INSERT INTO src_rank_sources(source_key,name,region,vendor_id,board_mode,site_url,is_custom,config_json,enabled,interval_seconds,lookback_months,min_delta_notify)
+         VALUES(?,?,?,?,?,?,0,'{}',1,?,?,1)
          ON CONFLICT(source_key) DO NOTHING`,
       )
       .run(
         adapter.sourceKey,
         adapter.name,
+        adapter.region || 'domestic',
         matched ? matched.id : null,
         adapter.boardMode,
         adapter.siteUrl,
@@ -185,9 +191,11 @@ export function parseSourceRow(r: any): SrcRankSourceRow {
   return {
     source_key: String(r.source_key),
     name: String(r.name),
+    region: r.region === 'foreign' ? 'foreign' : 'domestic',
     vendor_id: r.vendor_id == null ? null : Number(r.vendor_id),
     vendor_name: r.vendor_name ?? null,
-    board_mode: r.board_mode === 'total' ? 'total' : 'monthly',
+    board_mode:
+      r.board_mode === 'total' ? 'total' : r.board_mode === 'quarterly' ? 'quarterly' : 'monthly',
     site_url: String(r.site_url || ''),
     is_custom: Boolean(r.is_custom),
     custom_config: customConfig,
@@ -281,7 +289,9 @@ export async function checkSrcRankSource(
   const periods =
     sourceRow.board_mode === 'monthly'
       ? currentMonthlyPeriods(Number(sourceRow.lookback_months) || 1)
-      : ['total'];
+      : sourceRow.board_mode === 'quarterly'
+        ? currentQuarterlyPeriods()
+        : ['total'];
 
   const notify = options.notify !== false;
   const channels = notify ? (await listSrcRankChannels()).filter((c) => c.enabled) : [];
@@ -377,6 +387,7 @@ export async function checkSrcRankSource(
             id: Number(inserted?.id || 0),
             source_key: sourceKey,
             source_name: sourceRow.name,
+            region: sourceRow.region,
             board_period: period,
             user_key: ev.userKey,
             display_name: ev.displayName,

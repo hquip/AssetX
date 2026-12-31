@@ -13,6 +13,8 @@ export function formatBeijingTime(isoOrDate: string | Date = new Date()): string
 export function formatBoardPeriodLabel(period: string): string {
   const m = /^(\d{4})-(\d{2})$/.exec(period);
   if (m) return `${m[1]}年${Number(m[2])}月`;
+  const q = /^(\d{4})-Q([1-4])$/.exec(period);
+  if (q) return `${q[1]}年Q${q[2]}`;
   if (period === 'total') return '总榜';
   return period;
 }
@@ -76,9 +78,12 @@ export function buildFeishuPayload(markdown: string, secret = '', nowMs = Date.n
 export function matchesChannelFilter(
   channel: SrcRankChannelRow,
   sourceKey: string,
-  event: Pick<SrcRankEventRow, 'display_name' | 'delta_score' | 'new_rank'>,
+  event: Pick<SrcRankEventRow, 'display_name' | 'delta_score' | 'new_rank' | 'region'>,
 ): boolean {
   const f = channel.filter || {};
+  if (f.region && f.region !== 'all' && event.region && f.region !== event.region) {
+    return false;
+  }
   if (Array.isArray(f.source_keys) && f.source_keys.length > 0 && !f.source_keys.includes(sourceKey)) {
     return false;
   }

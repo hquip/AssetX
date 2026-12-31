@@ -6,7 +6,8 @@ export interface RankEntry {
   teamName?: string;
 }
 
-export type BoardMode = 'monthly' | 'total';
+export type BoardMode = 'monthly' | 'quarterly' | 'total';
+export type SourceRegion = 'domestic' | 'foreign';
 
 export interface CustomSourceConfig {
   parser: 'json' | 'html_table';
@@ -32,6 +33,7 @@ export interface CustomSourceConfig {
 export interface SrcRankAdapter {
   sourceKey: string;
   name: string;
+  region?: SourceRegion;
   vendorKeywords: string[];
   boardMode: BoardMode;
   siteUrl: string;
@@ -42,6 +44,7 @@ export interface SrcRankAdapter {
 export interface SrcRankSourceRow {
   source_key: string;
   name: string;
+  region: SourceRegion;
   vendor_id: number | null;
   vendor_name?: string | null;
   board_mode: BoardMode;
@@ -65,6 +68,7 @@ export interface SrcRankEventRow {
   id: number;
   source_key: string;
   source_name?: string;
+  region?: SourceRegion;
   vendor_id?: number | null;
   board_period: string;
   user_key: string;
@@ -81,6 +85,7 @@ export interface SrcRankEventRow {
 export type ChannelType = 'feishu' | 'wecom' | 'dingtalk' | 'telegram' | 'webhook';
 
 export interface ChannelFilter {
+  region?: 'all' | SourceRegion;
   source_keys?: string[];
   min_delta?: number;
   max_rank?: number;

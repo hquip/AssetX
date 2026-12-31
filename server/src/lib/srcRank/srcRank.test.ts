@@ -141,6 +141,7 @@ test('buildFeishuPayload formats card matching screenshot and signs when secret 
     '2026-12-30 21:17:32\n**字节 2026年11月**\n- Secx 名次17→11 2402→3402 (+1000)',
   );
   assert.equal(formatBoardPeriodLabel('total'), '总榜');
+  assert.equal(formatBoardPeriodLabel('2026-Q4'), '2026年Q4');
   const card = buildFeishuPayload(md, 'my-secret', 1798687000_000) as any;
   assert.equal(card.msg_type, 'interactive');
   assert.equal(card.card.header.template, 'red');
@@ -153,16 +154,17 @@ test('buildFeishuPayload formats card matching screenshot and signs when secret 
     webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test',
     secret: '',
     enabled: true,
-    filter: { source_keys: ['xiaomi', 'bytedance'], min_delta: 500, max_rank: 15 },
+    filter: { region: 'domestic', source_keys: ['xiaomi', 'bytedance'], min_delta: 500, max_rank: 15 },
     last_sent_at: null,
     last_error: '',
     created_at: '',
     updated_at: '',
   };
-  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000, new_rank: 11 }), true);
-  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000, new_rank: 20 }), false);
-  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 100, new_rank: 11 }), false);
-  assert.equal(matchesChannelFilter(ch, 'jd', { display_name: 'Secx', delta_score: 2000, new_rank: 5 }), false);
+  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000, new_rank: 11, region: 'domestic' }), true);
+  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000, new_rank: 11, region: 'foreign' }), false);
+  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000, new_rank: 20, region: 'domestic' }), false);
+  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 100, new_rank: 11, region: 'domestic' }), false);
+  assert.equal(matchesChannelFilter(ch, 'jd', { display_name: 'Secx', delta_score: 2000, new_rank: 5, region: 'domestic' }), false);
 });
 
 test('computeRankDiff enforces maxRankNotify scope and cutoff tied-score guard', () => {

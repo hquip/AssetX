@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db';
 import { requireAdmin, requireAuth } from '../auth';
-import { currentMonthlyPeriods } from '../lib/srcRank/adapters';
+import { currentMonthlyPeriods, currentQuarterlyPeriods } from '../lib/srcRank/adapters';
 import {
   assertSafePublicUrl,
   fetchCustomSourcePeriod,
@@ -26,6 +26,7 @@ function maskChannel(ch: SrcRankChannelRow) {
 }
 
 const eventsQuerySchema = z.object({
+  region: z.enum(['', 'domestic', 'foreign']).optional().default(''),
   source_key: z.string().max(40).optional().default(''),
   period: z.string().max(20).optional().default(''),
   q: z.string().max(120).optional().default(''),
@@ -68,7 +69,8 @@ const createSourceSchema = z.object({
     .toLowerCase()
     .regex(/^[a-z0-9][a-z0-9_-]{1,35}$/, '标识仅支持小写字母、数字、下划线和连字符（2~36位）'),
   name: z.string().trim().min(1).max(60),
-  board_mode: z.enum(['monthly', 'total']).default('monthly'),
+  region: z.enum(['domestic', 'foreign']).optional().default('domestic'),
+  board_mode: z.enum(['monthly', 'quarterly', 'total']).default('monthly'),
   site_url: z.string().trim().max(500).optional().default(''),
   vendor_id: z.coerce.number().int().positive().nullable().optional().default(null),
   interval_seconds: z.coerce.number().int().min(60).max(86400).optional().default(120),
@@ -81,6 +83,7 @@ const createSourceSchema = z.object({
 
 const channelFilterSchema = z
   .object({
+    region: z.enum(['all', 'domestic', 'foreign']).optional(),
     source_keys: z.array(z.string().max(40)).max(50).optional(),
     min_delta: z.coerce.number().min(0).max(1_000_000).optional(),
     max_rank: z.coerce.number().int().min(0).max(500).optional(),
@@ -117,6 +120,10 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     const isAdmin = (req as any).user?.role === 'admin';
     const conds: string[] = ['1=1'];
     const params: any[] = [];
+    if (qp.region) {
+      conds.push('s.region=?');
+      params.push(qp.region);
+    }
     if (qp.source_key) {
       conds.push('e.source_key=?');
       params.push(qp.source_key);
@@ -136,7 +143,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     const where = conds.join(' AND ');
     const rows = (await db
       .prepare(
-        `SELECT e.*, s.name AS source_name, s.vendor_id, s.site_url
+        `SELECT e.*, s.name AS source_name, s.region, s.vendor_id, s.site_url
          FROM src_rank_events e
          JOIN src_rank_sources s ON s.source_key=e.source_key
          WHERE ${where}
@@ -174,7 +181,13 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
         .all() as Promise<Array<{ board_period: string }>>,
     ]);
 
-    const periods = [...new Set([...currentMonthlyPeriods(1), ...periodRows.map((p) => p.board_period)])];
+    const periods = [
+      ...new Set([
+        ...currentMonthlyPeriods(1),
+        ...currentQuarterlyPeriods(),
+        ...periodRows.map((p) => p.board_period),
+      ]),
+    ];
     return {
       settings,
       sources,
@@ -202,7 +215,11 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
 
     const period =
       qp.period ||
-      (src.board_mode === 'monthly' ? currentMonthlyPeriods(0)[0] : 'total');
+      (src.board_mode === 'monthly'
+        ? currentMonthlyPeriods(0)[0]
+        : src.board_mode === 'quarterly'
+          ? currentQuarterlyPeriods()[0]
+          : 'total');
 
     const conds = ['source_key=?', 'board_period=?'];
     const params: any[] = [qp.source_key, period];
@@ -306,13 +323,14 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     await db
       .prepare(
         `INSERT INTO src_rank_sources(
-           source_key,name,vendor_id,board_mode,site_url,is_custom,config_json,
+           source_key,name,region,vendor_id,board_mode,site_url,is_custom,config_json,
            enabled,interval_seconds,lookback_months,min_delta_notify,max_rank_notify,next_check_at
-         ) VALUES(?,?,?,?,?,1,?,?,?,?,?,?,0)`,
+         ) VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?,0)`,
       )
       .run(
         body.source_key,
         body.name,
+        body.region,
         body.vendor_id,
         body.board_mode,
         body.site_url || '',
@@ -333,6 +351,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     const body = z
       .object({
         source_keys: z.array(z.string().min(1).max(40)).max(200).optional(),
+        region: z.enum(['domestic', 'foreign']).optional(),
         enabled: z.boolean().optional(),
         interval_seconds: z.coerce.number().int().min(60).max(86400).optional(),
         lookback_months: z.coerce.number().int().min(0).max(3).optional(),
@@ -348,7 +367,9 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
             `SELECT * FROM src_rank_sources WHERE source_key IN (${keys.map(() => '?').join(',')})`,
           )
           .all(...keys)
-      : await db.prepare('SELECT * FROM src_rank_sources').all()) as any[];
+      : body.region
+        ? await db.prepare('SELECT * FROM src_rank_sources WHERE region=?').all(body.region)
+        : await db.prepare('SELECT * FROM src_rank_sources').all()) as any[];
 
     let updated = 0;
     await db.transaction(async () => {
@@ -385,7 +406,8 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     const body = z
       .object({
         name: z.string().trim().min(1).max(60).optional(),
-        board_mode: z.enum(['monthly', 'total']).optional(),
+        region: z.enum(['domestic', 'foreign']).optional(),
+        board_mode: z.enum(['monthly', 'quarterly', 'total']).optional(),
         site_url: z.string().trim().max(500).optional(),
         enabled: z.boolean().optional(),
         interval_seconds: z.coerce.number().int().min(60).max(86400).optional(),
@@ -400,6 +422,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     const isCustom = Boolean(cur.is_custom);
     const nextBoardMode = isCustom ? (body.board_mode ?? cur.board_mode) : cur.board_mode;
     const nextName = isCustom ? (body.name ?? cur.name) : cur.name;
+    const nextRegion = isCustom ? (body.region ?? cur.region ?? 'domestic') : (cur.region ?? 'domestic');
     const nextSiteUrl = isCustom ? (body.site_url ?? cur.site_url) : cur.site_url;
     let nextConfigJson = cur.config_json || '{}';
 
@@ -424,11 +447,12 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     await db
       .prepare(
         `UPDATE src_rank_sources
-         SET name=?,board_mode=?,site_url=?,config_json=?,enabled=?,interval_seconds=?,lookback_months=?,min_delta_notify=?,max_rank_notify=?,vendor_id=?,next_check_at=0,last_error=''
+         SET name=?,region=?,board_mode=?,site_url=?,config_json=?,enabled=?,interval_seconds=?,lookback_months=?,min_delta_notify=?,max_rank_notify=?,vendor_id=?,next_check_at=0,last_error=''
          WHERE source_key=?`,
       )
       .run(
         nextName,
+        nextRegion,
         nextBoardMode,
         nextSiteUrl,
         nextConfigJson,

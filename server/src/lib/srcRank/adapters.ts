@@ -104,6 +104,46 @@ async function fetchJson<T = any>(
   return JSON.parse(text) as T;
 }
 
+async function fetchJsonPost<T = any>(
+  url: string,
+  payload: unknown,
+  headers: Record<string, string> = {},
+  signal?: AbortSignal,
+  timeoutMs = 15_000,
+): Promise<T> {
+  const reqHeaders = {
+    'User-Agent': UA,
+    Accept: 'application/json, text/plain, */*',
+    'Content-Type': 'application/json',
+    ...headers,
+  };
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`http_${res.status}`);
+      return (await res.json()) as T;
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted || attempt >= 1) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+  throw new Error(formatFetchError(lastErr));
+}
+
 export function parseScore(val: unknown): number {
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
   const cleaned = String(val ?? '').replace(/,/g, '').trim();
@@ -135,6 +175,19 @@ export function parsePeriod(period: string): { year: number; month: number; last
   const month = Number(m[2]);
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
   return { year, month, lastDay };
+}
+
+export function parseQuarterPeriod(period: string): { year: number; quarter: number } {
+  const m = /^(\d{4})-Q([1-4])$/.exec(period);
+  if (!m) throw new Error(`invalid_quarter_period:${period}`);
+  return { year: Number(m[1]), quarter: Number(m[2]) };
+}
+
+export function currentQuarterlyPeriods(now = new Date()): string[] {
+  const cst = new Date(now.getTime() + 8 * 3600_000);
+  const y = cst.getUTCFullYear();
+  const q = Math.floor(cst.getUTCMonth() / 3) + 1;
+  return [`${y}-Q${q}`];
 }
 
 /** Return Beijing-time YYYY-MM list: [currentMonth, prevMonth, ...]. */
@@ -706,6 +759,170 @@ const vipAdapter: SrcRankAdapter = {
   },
 };
 
+/** 20~22. HackerOne (GraphQL: 季度声誉榜 / 季度高危榜 / 总声誉榜) */
+function makeHackerOneAdapter(opts: {
+  sourceKey: string;
+  name: string;
+  boardMode: 'quarterly' | 'total';
+  gqlKey: 'HIGHEST_REPUTATION' | 'HIGH_CRIT_REPUTATION' | 'ALL_TIME_REPUTATION';
+  fragmentType:
+    | 'HighestReputationLeaderboardEntry'
+    | 'HighCritReputationLeaderboardEntry'
+    | 'AllTimeReputationLeaderboardEntry';
+  siteUrl: string;
+}): SrcRankAdapter {
+  return {
+    sourceKey: opts.sourceKey,
+    name: opts.name,
+    region: 'foreign',
+    vendorKeywords: ['hackerone'],
+    boardMode: opts.boardMode,
+    defaultIntervalSeconds: 300,
+    siteUrl: opts.siteUrl,
+    async fetchPeriod(period, signal) {
+      const dateArgs =
+        opts.boardMode === 'quarterly'
+          ? (() => {
+              const { year, quarter } = parseQuarterPeriod(period);
+              return `, year: ${year}, quarter: ${quarter}`;
+            })()
+          : '';
+      const query = `{ leaderboard_entries(key: ${opts.gqlKey}${dateArgs}, first: 100) { edges { node { ... on ${opts.fragmentType} { rank reputation user { id username name } } } } } }`;
+      const res = await fetchJsonPost<any>('https://hackerone.com/graphql', { query }, {}, signal);
+      if (Array.isArray(res?.errors) && res.errors.length > 0) {
+        throw new Error(`h1_gql:${String(res.errors[0]?.message || 'error').slice(0, 80)}`);
+      }
+      const edges = Array.isArray(res?.data?.leaderboard_entries?.edges)
+        ? res.data.leaderboard_entries.edges
+        : [];
+      const items: RankEntry[] = [];
+      for (let i = 0; i < edges.length; i++) {
+        const node = edges[i]?.node;
+        const username = String(node?.user?.username || '').trim();
+        if (!username) continue;
+        const uid = node?.user?.id ? String(node.user.id) : username;
+        items.push({
+          userKey: `h1:${uid}`,
+          displayName: username,
+          rank: Number(node.rank) || i + 1,
+          score: parseScore(node.reputation),
+        });
+      }
+      return dedupeEntries(items);
+    },
+  };
+}
+
+const hackeroneQuarterAdapter = makeHackerOneAdapter({
+  sourceKey: 'hackerone_quarter',
+  name: 'HackerOne 季度榜',
+  boardMode: 'quarterly',
+  gqlKey: 'HIGHEST_REPUTATION',
+  fragmentType: 'HighestReputationLeaderboardEntry',
+  siteUrl: 'https://hackerone.com/leaderboard/highest-reputation',
+});
+
+const hackeroneHighCritAdapter = makeHackerOneAdapter({
+  sourceKey: 'hackerone_highcrit',
+  name: 'HackerOne 高危榜',
+  boardMode: 'quarterly',
+  gqlKey: 'HIGH_CRIT_REPUTATION',
+  fragmentType: 'HighCritReputationLeaderboardEntry',
+  siteUrl: 'https://hackerone.com/leaderboard/high-crit-reputation',
+});
+
+const hackeroneAllAdapter = makeHackerOneAdapter({
+  sourceKey: 'hackerone_all',
+  name: 'HackerOne 总榜',
+  boardMode: 'total',
+  gqlKey: 'ALL_TIME_REPUTATION',
+  fragmentType: 'AllTimeReputationLeaderboardEntry',
+  siteUrl: 'https://hackerone.com/leaderboard/all-time',
+});
+
+/** 23. YesWeHack (Global Ranking API) */
+const yesWeHackAdapter: SrcRankAdapter = {
+  sourceKey: 'yeswehack',
+  name: 'YesWeHack',
+  region: 'foreign',
+  vendorKeywords: ['yeswehack'],
+  boardMode: 'total',
+  defaultIntervalSeconds: 300,
+  siteUrl: 'https://yeswehack.com/ranking',
+  async fetchPeriod(_period, signal) {
+    const res = await fetchJson<any>(
+      'https://api.yeswehack.com/ranking?page=1&resultsPerPage=100',
+      {},
+      signal,
+    );
+    const rows = Array.isArray(res?.items) ? res.items : [];
+    const items: RankEntry[] = rows
+      .map((r: any, idx: number) => {
+        const nick = String(r.username || r.slug || '').trim();
+        if (!nick) return null;
+        return {
+          userKey: `ywh:${String(r.slug || nick).toLowerCase()}`,
+          displayName: nick,
+          rank: Number(r.rank) || idx + 1,
+          score: parseScore(r.points),
+        } as RankEntry;
+      })
+      .filter(Boolean) as RankEntry[];
+    return dedupeEntries(items);
+  },
+};
+
+/** 24~25. Intigriti (实时总榜 & 高危榜) */
+function makeIntigritiAdapter(opts: {
+  sourceKey: string;
+  name: string;
+  highSeverities: boolean;
+}): SrcRankAdapter {
+  const qs = opts.highSeverities ? 'amount=100&highSeverities=true' : 'amount=100';
+  return {
+    sourceKey: opts.sourceKey,
+    name: opts.name,
+    region: 'foreign',
+    vendorKeywords: ['intigriti'],
+    boardMode: 'total',
+    defaultIntervalSeconds: 300,
+    siteUrl: 'https://app.intigriti.com/leaderboard',
+    async fetchPeriod(_period, signal) {
+      const res = await fetchJson<any>(
+        `https://app.intigriti.com/api/leaderboard/leaderboard/platform/alltime?${qs}`,
+        {},
+        signal,
+      );
+      const rows = Array.isArray(res) ? res : [];
+      const items: RankEntry[] = rows
+        .map((r: any, idx: number) => {
+          const nick = String(r.userName || '').trim();
+          if (!nick) return null;
+          return {
+            userKey: r.userId ? `inti:${String(r.userId)}` : `inti:${normalizeNameKey(nick)}`,
+            displayName: nick,
+            rank: Number(r.rank) || idx + 1,
+            score: parseScore(r.reputation),
+          } as RankEntry;
+        })
+        .filter(Boolean) as RankEntry[];
+      return dedupeEntries(items);
+    },
+  };
+}
+
+const intigritiAllAdapter = makeIntigritiAdapter({
+  sourceKey: 'intigriti',
+  name: 'Intigriti 总榜',
+  highSeverities: false,
+});
+
+const intigritiHighAdapter = makeIntigritiAdapter({
+  sourceKey: 'intigriti_high',
+  name: 'Intigriti 高危榜',
+  highSeverities: true,
+});
+
 export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   xiaomiAdapter,
   bytedanceAdapter,
@@ -726,6 +943,12 @@ export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   eastmoneyAdapter,
   tuniuAdapter,
   vipAdapter,
+  hackeroneQuarterAdapter,
+  hackeroneHighCritAdapter,
+  hackeroneAllAdapter,
+  yesWeHackAdapter,
+  intigritiAllAdapter,
+  intigritiHighAdapter,
 ];
 
 export const SRC_RANK_ADAPTER_MAP = new Map<string, SrcRankAdapter>(

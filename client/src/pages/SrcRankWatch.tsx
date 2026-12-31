@@ -60,9 +60,10 @@ type CustomSourceConfig = {
 type SourceItem = {
   source_key: string;
   name: string;
+  region: 'domestic' | 'foreign';
   vendor_id: number | null;
   vendor_name?: string | null;
-  board_mode: 'monthly' | 'total';
+  board_mode: 'monthly' | 'quarterly' | 'total';
   site_url: string;
   is_custom: boolean;
   custom_config: CustomSourceConfig | null;
@@ -82,6 +83,7 @@ type EventItem = {
   id: number;
   source_key: string;
   source_name: string;
+  region?: 'domestic' | 'foreign';
   vendor_id: number | null;
   site_url?: string;
   board_period: string;
@@ -114,7 +116,13 @@ type ChannelItem = {
   webhook_url: string;
   has_secret: boolean;
   enabled: boolean;
-  filter: { source_keys?: string[]; min_delta?: number; max_rank?: number; watch_users?: string[] };
+  filter: {
+    region?: 'all' | 'domestic' | 'foreign';
+    source_keys?: string[];
+    min_delta?: number;
+    max_rank?: number;
+    watch_users?: string[];
+  };
   last_sent_at: string | null;
   last_error: string;
 };
@@ -149,7 +157,8 @@ type CustomFormState = {
   editingKey: string | null;
   source_key: string;
   name: string;
-  board_mode: 'monthly' | 'total';
+  region: 'domestic' | 'foreign';
+  board_mode: 'monthly' | 'quarterly' | 'total';
   site_url: string;
   vendor_id: string;
   interval_seconds: number;
@@ -192,6 +201,7 @@ const EMPTY_CUSTOM_FORM: CustomFormState = {
   editingKey: null,
   source_key: '',
   name: '',
+  region: 'domestic',
   board_mode: 'monthly',
   site_url: '',
   vendor_id: '',
@@ -228,7 +238,15 @@ const CHANNEL_LABELS: Record<ChannelItem['channel_type'], string> = {
 function fmtPeriod(p: string) {
   const m = /^(\d{4})-(\d{2})$/.exec(p);
   if (m) return `${m[1]}年${Number(m[2])}月`;
+  const q = /^(\d{4})-Q([1-4])$/.exec(p);
+  if (q) return `${q[1]}年Q${q[2]}`;
   return p === 'total' ? '实时总榜' : p;
+}
+
+function fmtBoardMode(mode: SourceItem['board_mode']) {
+  if (mode === 'monthly') return '月榜';
+  if (mode === 'quarterly') return '季度榜';
+  return '实时总榜';
 }
 
 function fmtNum(n: number) {
@@ -301,6 +319,7 @@ function ChannelCreateForm({
   const [secret, setSecret] = useState('');
   const [minDelta, setMinDelta] = useState('0');
   const [maxRank, setMaxRank] = useState('0');
+  const [regionFilter, setRegionFilter] = useState<'all' | 'domestic' | 'foreign'>('all');
   const [users, setUsers] = useState('');
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
@@ -355,6 +374,7 @@ function ChannelCreateForm({
           secret: secret.trim(),
           enabled: true,
           filter: {
+            region: regionFilter !== 'all' ? regionFilter : undefined,
             source_keys: selectedKeys.length ? selectedKeys : undefined,
             min_delta: Number(minDelta) > 0 ? Number(minDelta) : undefined,
             max_rank: Number(maxRank) > 0 ? Number(maxRank) : undefined,
@@ -366,6 +386,7 @@ function ChannelCreateForm({
       setSecret('');
       setMinDelta('0');
       setMaxRank('0');
+      setRegionFilter('all');
       setUsers('');
       setSelectedKeys([]);
       setLocalMsg({ ok: true, text: '推送渠道已保存并启用！上方列表可随时点击「测试推送」或删除。' });
@@ -383,7 +404,7 @@ function ChannelCreateForm({
         <Plus size={14} />
         新增推送渠道
       </div>
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <label className="space-y-1 text-xs text-slate-600">
           <div>渠道名称</div>
           <Field
@@ -405,6 +426,17 @@ function ChannelCreateForm({
             <option value="wecom">企业微信群机器人</option>
             <option value="telegram">Telegram Bot sendMessage URL</option>
             <option value="webhook">自定义 JSON Webhook</option>
+          </Select>
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>推送区域</div>
+          <Select
+            value={regionFilter}
+            onChange={(e) => setRegionFilter(e.target.value as 'all' | 'domestic' | 'foreign')}
+          >
+            <option value="all">全部（国内 + 国外）</option>
+            <option value="domestic">仅国内 SRC</option>
+            <option value="foreign">仅国外 SRC</option>
           </Select>
         </label>
         <label className="space-y-1 text-xs text-slate-600">
@@ -506,6 +538,8 @@ export default function SrcRankWatch() {
 
   const [tab, setTab] = useState<'events' | 'snapshots' | 'config'>('events');
   const [eventsData, setEventsData] = useState<EventsResponse | null>(null);
+  const [regionFilter, setRegionFilter] = useState<'' | 'domestic' | 'foreign'>('');
+  const [configRegionFilter, setConfigRegionFilter] = useState<'' | 'domestic' | 'foreign'>('');
   const [sourceFilter, setSourceFilter] = useState('');
   const [periodFilter, setPeriodFilter] = useState('');
   const [minDelta, setMinDelta] = useState('');
@@ -574,6 +608,7 @@ export default function SrcRankWatch() {
         const res = await api<EventsResponse>(
           '/api/src-rank/events' +
             qs({
+              region: regionFilter || undefined,
               source_key: sourceFilter,
               period: periodFilter,
               q: query,
@@ -623,7 +658,7 @@ export default function SrcRankWatch() {
       active?.abort();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [sourceFilter, periodFilter, query, minDelta, page, version, autoRefreshSec, tab]);
+  }, [regionFilter, sourceFilter, periodFilter, query, minDelta, page, version, autoRefreshSec, tab]);
 
   // Load snapshots when on snapshots tab (also auto-refreshes silently)
   useEffect(() => {
@@ -806,6 +841,7 @@ export default function SrcRankWatch() {
       editingKey: src.source_key,
       source_key: src.source_key,
       name: src.name,
+      region: src.region || 'domestic',
       board_mode: src.board_mode,
       site_url: src.site_url || '',
       vendor_id: src.vendor_id ? String(src.vendor_id) : '',
@@ -874,6 +910,7 @@ export default function SrcRankWatch() {
     try {
       const payload = {
         name: customForm.name.trim(),
+        region: customForm.region,
         board_mode: customForm.board_mode,
         site_url: customForm.site_url.trim(),
         vendor_id: customForm.vendor_id ? Number(customForm.vendor_id) : null,
@@ -984,6 +1021,11 @@ export default function SrcRankWatch() {
     Boolean(heartbeat) &&
     Date.now() - Date.parse(heartbeat || '') < 120_000;
   const sources = eventsData?.sources || [];
+  const filteredConfigSources = configRegionFilter
+    ? sources.filter((s) => s.region === configRegionFilter)
+    : sources;
+  const domesticCount = sources.filter((s) => s.region !== 'foreign').length;
+  const foreignCount = sources.filter((s) => s.region === 'foreign').length;
 
   return (
     <div className="min-w-0 space-y-5 [&_select]:max-w-full [&_input]:max-w-full">
@@ -1116,6 +1158,19 @@ export default function SrcRankWatch() {
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
               <Select
+                aria-label="筛选区域"
+                value={regionFilter}
+                onChange={(e) => {
+                  setRegionFilter(e.target.value as '' | 'domestic' | 'foreign');
+                  setSourceFilter('');
+                  setPage(1);
+                }}
+              >
+                <option value="">全部区域（国内+国外）</option>
+                <option value="domestic">仅国内 SRC ({domesticCount})</option>
+                <option value="foreign">仅国外 SRC ({foreignCount})</option>
+              </Select>
+              <Select
                 aria-label="筛选 SRC 平台"
                 value={sourceFilter}
                 onChange={(e) => {
@@ -1124,11 +1179,14 @@ export default function SrcRankWatch() {
                 }}
               >
                 <option value="">全部 SRC 平台</option>
-                {sources.map((s) => (
-                  <option key={s.source_key} value={s.source_key}>
-                    {s.name}
-                  </option>
-                ))}
+                {sources
+                  .filter((s) => !regionFilter || s.region === regionFilter)
+                  .map((s) => (
+                    <option key={s.source_key} value={s.source_key}>
+                      {s.region === 'foreign' ? '[国外] ' : ''}
+                      {s.name}
+                    </option>
+                  ))}
               </Select>
               <Select
                 aria-label="筛选榜单周期"
@@ -1189,6 +1247,11 @@ export default function SrcRankWatch() {
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
+                        {ev.region === 'foreign' && (
+                          <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700">
+                            国外
+                          </span>
+                        )}
                         <span className="rounded-md bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-700">
                           {ev.source_name} {fmtPeriod(ev.board_period)}
                         </span>
@@ -1277,7 +1340,8 @@ export default function SrcRankWatch() {
               >
                 {sources.map((s) => (
                   <option key={s.source_key} value={s.source_key}>
-                    {s.name}（{s.board_mode === 'monthly' ? '月榜' : '总榜'}）
+                    {s.region === 'foreign' ? '[国外] ' : '[国内] '}
+                    {s.name}（{fmtBoardMode(s.board_mode)}）
                   </option>
                 ))}
               </Select>
@@ -1387,8 +1451,26 @@ export default function SrcRankWatch() {
             {/* Sources header + custom form */}
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-semibold text-slate-800">
-                  1. SRC 榜单监控源（内置 {sources.filter((s) => !s.is_custom).length} 家活跃 SRC + 支持自定义扩展）
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-sm font-semibold text-slate-800">
+                    1. SRC 榜单监控源（国内 {domesticCount} 家 + 国外 {foreignCount} 家）
+                  </div>
+                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">
+                    {([['', `全部 ${sources.length}`], ['domestic', `国内 ${domesticCount}`], ['foreign', `国外 ${foreignCount}`]] as const).map(([val, label]) => (
+                      <button
+                        key={val || 'all'}
+                        type="button"
+                        onClick={() => setConfigRegionFilter(val)}
+                        className={`rounded-md px-2 py-0.5 transition-colors ${
+                          configRegionFilter === val
+                            ? 'bg-white font-medium text-slate-800 shadow-sm'
+                            : 'text-slate-500 hover:text-slate-700'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
                 <Btn
                   variant="primary"
@@ -1412,6 +1494,28 @@ export default function SrcRankWatch() {
                       onClick={() => setSelectedSources(sources.map((s) => s.source_key))}
                     >
                       全选
+                    </button>
+                    <button
+                      type="button"
+                      className="text-accent hover:underline"
+                      onClick={() =>
+                        setSelectedSources(
+                          sources.filter((s) => s.region !== 'foreign').map((s) => s.source_key),
+                        )
+                      }
+                    >
+                      仅选国内
+                    </button>
+                    <button
+                      type="button"
+                      className="text-accent hover:underline"
+                      onClick={() =>
+                        setSelectedSources(
+                          sources.filter((s) => s.region === 'foreign').map((s) => s.source_key),
+                        )
+                      }
+                    >
+                      仅选国外
                     </button>
                     <button
                       type="button"
@@ -1547,13 +1651,28 @@ export default function SrcRankWatch() {
                       />
                     </label>
                     <label className="space-y-1 text-xs text-slate-600">
+                      <div>区域</div>
+                      <Select
+                        value={customForm.region}
+                        onChange={(e) =>
+                          setCustomForm({
+                            ...customForm,
+                            region: e.target.value as 'domestic' | 'foreign',
+                          })
+                        }
+                      >
+                        <option value="domestic">国内 SRC</option>
+                        <option value="foreign">国外 SRC</option>
+                      </Select>
+                    </label>
+                    <label className="space-y-1 text-xs text-slate-600">
                       <div>榜单模式</div>
                       <Select
                         value={customForm.board_mode}
                         onChange={(e) =>
                           setCustomForm({
                             ...customForm,
-                            board_mode: e.target.value as 'monthly' | 'total',
+                            board_mode: e.target.value as 'monthly' | 'quarterly' | 'total',
                           })
                         }
                       >
@@ -1894,7 +2013,7 @@ export default function SrcRankWatch() {
               )}
 
               <div className="space-y-2.5">
-                {sources.map((src) => (
+                {filteredConfigSources.map((src) => (
                   <div
                     key={src.source_key}
                     className="rounded-xl border border-slate-200/80 bg-white p-3.5"
@@ -1927,13 +2046,18 @@ export default function SrcRankWatch() {
                         >
                           {src.enabled ? '监控中' : '已停用'}
                         </button>
+                        {src.region === 'foreign' && (
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700">
+                            国外
+                          </span>
+                        )}
                         {src.is_custom && (
                           <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-accent">
                             自定义
                           </span>
                         )}
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-500">
-                          {src.board_mode === 'monthly' ? '月榜' : '实时总榜'}
+                          {fmtBoardMode(src.board_mode)}
                         </span>
                         <span className="text-xs text-slate-400">
                           快照 {src.snapshot_count || 0} 条 · 最近成功 {fmtTime(src.last_ok_at)}
@@ -2132,6 +2256,11 @@ export default function SrcRankWatch() {
                         </div>
                         <div className="truncate text-xs text-slate-400">{ch.webhook_url}</div>
                         <div className="flex flex-wrap gap-3 text-[11px] text-slate-500">
+                          {ch.filter?.region && ch.filter.region !== 'all' ? (
+                            <span>
+                              区域：{ch.filter.region === 'foreign' ? '仅国外 SRC' : '仅国内 SRC'}
+                            </span>
+                          ) : null}
                           {ch.filter?.source_keys?.length ? (
                             <span>限定平台：{ch.filter.source_keys.join(', ')}</span>
                           ) : (
