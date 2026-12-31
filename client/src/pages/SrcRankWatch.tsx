@@ -302,6 +302,15 @@ export default function SrcRankWatch() {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [autoRefreshSec, setAutoRefreshSec] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('x:src-rank-autorefresh');
+      return saved === null ? 30 : Number(saved);
+    } catch {
+      return 30;
+    }
+  });
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string>('');
 
   // Snapshots state
   const [snapSource, setSnapSource] = useState('xiaomi');
@@ -344,77 +353,122 @@ export default function SrcRankWatch() {
   const [newChSources, setNewChSources] = useState<string[]>([]);
   const [creatingCh, setCreatingCh] = useState(false);
 
-  // Load events + summary
+  // Load events + summary with silent auto-refresh (pauses when tab is hidden)
   useEffect(() => {
     let disposed = false;
-    const controller = new AbortController();
-    setBusy(true);
-    api<EventsResponse>(
-      '/api/src-rank/events' +
-        qs({
-          source_key: sourceFilter,
-          period: periodFilter,
-          q: query,
-          min_delta: minDelta ? Number(minDelta) : undefined,
-          page,
-          size: 30,
-        }),
-      { signal: controller.signal },
-    )
-      .then((res) => {
-        if (disposed) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let active: AbortController | undefined;
+
+    const load = async (initial = false) => {
+      if (disposed) return;
+      const controller = new AbortController();
+      active = controller;
+      if (initial) setBusy(true);
+      try {
+        const res = await api<EventsResponse>(
+          '/api/src-rank/events' +
+            qs({
+              source_key: sourceFilter,
+              period: periodFilter,
+              q: query,
+              min_delta: minDelta ? Number(minDelta) : undefined,
+              page,
+              size: 30,
+            }),
+          { signal: controller.signal },
+        );
+        if (disposed || controller.signal.aborted) return;
         setEventsData(res);
+        setLastRefreshedAt(new Date().toISOString());
         setError('');
         if (res.sources.length && !res.sources.some((s) => s.source_key === snapSource)) {
           setSnapSource(res.sources[0].source_key);
         }
-      })
-      .catch((e) => {
+      } catch (e) {
         if (!disposed && !isAbortError(e)) setError(errorMessage(e));
-      })
-      .finally(() => {
-        if (!disposed) setBusy(false);
-      });
+      } finally {
+        if (!disposed) {
+          if (initial) setBusy(false);
+          schedule();
+        }
+      }
+    };
+
+    const schedule = () => {
+      if (disposed || autoRefreshSec <= 0) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (document.visibilityState === 'visible') void load(false);
+        else schedule();
+      }, autoRefreshSec * 1000);
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && autoRefreshSec > 0 && !disposed) {
+        clearTimeout(timer);
+        void load(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    void load(true);
     return () => {
       disposed = true;
-      controller.abort();
+      clearTimeout(timer);
+      active?.abort();
+      document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [sourceFilter, periodFilter, query, minDelta, page, version]);
+  }, [sourceFilter, periodFilter, query, minDelta, page, version, autoRefreshSec]);
 
-  // Load snapshots when on snapshots tab
+  // Load snapshots when on snapshots tab (also auto-refreshes silently)
   useEffect(() => {
     if (tab !== 'snapshots' || !snapSource) return;
     let disposed = false;
-    const controller = new AbortController();
-    setSnapBusy(true);
-    api<SnapshotsResponse>(
-      '/api/src-rank/snapshots' +
-        qs({
-          source_key: snapSource,
-          period: snapPeriod,
-          q: snapQuery,
-          page: snapPage,
-          size: 50,
-        }),
-      { signal: controller.signal },
-    )
-      .then((res) => {
-        if (!disposed) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let active: AbortController | undefined;
+
+    const loadSnap = async (initial = false) => {
+      if (disposed) return;
+      const controller = new AbortController();
+      active = controller;
+      if (initial) setSnapBusy(true);
+      try {
+        const res = await api<SnapshotsResponse>(
+          '/api/src-rank/snapshots' +
+            qs({
+              source_key: snapSource,
+              period: snapPeriod,
+              q: snapQuery,
+              page: snapPage,
+              size: 50,
+            }),
+          { signal: controller.signal },
+        );
+        if (!disposed && !controller.signal.aborted) {
           setSnapData(res);
           setError('');
         }
-      })
-      .catch((e) => {
+      } catch (e) {
         if (!disposed && !isAbortError(e)) setError(errorMessage(e));
-      })
-      .finally(() => {
-        if (!disposed) setSnapBusy(false);
-      });
+      } finally {
+        if (!disposed) {
+          if (initial) setSnapBusy(false);
+          if (autoRefreshSec > 0) {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              if (document.visibilityState === 'visible') void loadSnap(false);
+            }, autoRefreshSec * 1000);
+          }
+        }
+      }
+    };
+
+    void loadSnap(true);
     return () => {
       disposed = true;
-      controller.abort();
+      clearTimeout(timer);
+      active?.abort();
     };
-  }, [tab, snapSource, snapPeriod, snapQuery, snapPage, version]);
+  }, [tab, snapSource, snapPeriod, snapQuery, snapPage, version, autoRefreshSec]);
 
   // Load admin config (vendors + channels)
   const loadAdminExtras = useCallback(async () => {
@@ -775,10 +829,33 @@ export default function SrcRankWatch() {
         title="SRC 排行榜监控"
         desc="持续巡检主流与自定义 SRC 月榜及总榜（默认同时跟踪当月与上月补发），捕捉积分上涨与名次跃升并实时推送"
         actions={
-          <Btn onClick={() => setVersion((v) => v + 1)}>
-            <RefreshCw size={14} />
-            刷新
-          </Btn>
+          <div className="flex flex-wrap items-center gap-2">
+            {lastRefreshedAt && (
+              <span className="hidden text-xs text-slate-400 sm:inline">
+                更新于 {fmtTime(lastRefreshedAt)}
+              </span>
+            )}
+            <Select
+              aria-label="页面自动刷新间隔"
+              value={autoRefreshSec}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setAutoRefreshSec(v);
+                try {
+                  localStorage.setItem('x:src-rank-autorefresh', String(v));
+                } catch {}
+              }}
+            >
+              <option value={15}>自动刷新：15 秒</option>
+              <option value={30}>自动刷新：30 秒</option>
+              <option value={60}>自动刷新：60 秒</option>
+              <option value={0}>自动刷新：关闭</option>
+            </Select>
+            <Btn onClick={() => setVersion((v) => v + 1)}>
+              <RefreshCw size={14} />
+              立即刷新
+            </Btn>
+          </div>
         }
       />
 
