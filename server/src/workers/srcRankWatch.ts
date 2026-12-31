@@ -3,6 +3,7 @@ import {
   checkSrcRankSource,
   getSrcRankSettings,
   initSrcRankWatch,
+  sendDailySrcDigest,
   touchSrcRankHeartbeat,
 } from '../lib/srcRank/store';
 
@@ -28,6 +29,26 @@ async function runLoop() {
       if (Date.now() - lastHeartbeat >= 15_000) {
         await touchSrcRankHeartbeat();
         lastHeartbeat = Date.now();
+        try {
+          const digestRes = await sendDailySrcDigest({ force: false });
+          if (!digestRes.skipped) {
+            console.log(
+              JSON.stringify({
+                component: 'src-rank-watch',
+                event: 'daily_digest_sent',
+                ...digestRes,
+              }),
+            );
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              component: 'src-rank-watch',
+              event: 'daily_digest_error',
+              error: String((err as Error)?.message || err),
+            }),
+          );
+        }
       }
       if (!settings.enabled) {
         await wait(5_000);

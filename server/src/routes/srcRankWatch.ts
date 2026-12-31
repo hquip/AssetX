@@ -17,6 +17,7 @@ import {
   listSrcRankSources,
   parseChannelRow,
   saveSrcRankSettings,
+  sendDailySrcDigest,
 } from '../lib/srcRank/store';
 import type { ChannelFilter, CustomSourceConfig, SrcRankChannelRow } from '../lib/srcRank/types';
 
@@ -497,10 +498,21 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
       .object({
         enabled: z.boolean(),
         default_interval_seconds: z.coerce.number().int().min(60).max(86400).default(120),
+        daily_digest_enabled: z.boolean().optional(),
+        daily_digest_hour: z.coerce.number().int().min(0).max(23).optional(),
       })
       .parse(req.body || {});
     const settings = await saveSrcRankSettings(body);
     return { settings };
+  });
+
+  /** Manually send today's SRC daily summary digest to all enabled channels */
+  app.post('/api/src-rank/digest/send', { preHandler: requireAdmin }, async (_req, reply) => {
+    const result = await sendDailySrcDigest({ force: true });
+    if (result.channelsSent === 0 && result.errors.length > 0) {
+      return reply.code(502).send({ error: `日报推送失败：${result.errors.join('；')}` });
+    }
+    return { ok: true, result };
   });
 
   app.get('/api/src-rank/channels', { preHandler: requireAdmin }, async (_req, reply) => {

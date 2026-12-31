@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { currentMonthlyPeriods, parseScore } from './adapters';
 import { computeRankDiff } from './diff';
 import {
+  buildDailyDigestStats,
+  buildDingTalkDailyDigestPayload,
   buildDingTalkPayload,
   buildFeishuPayload,
   buildNotificationMarkdown,
@@ -211,4 +213,75 @@ test('computeRankDiff enforces maxRankNotify scope and cutoff tied-score guard',
   const all = computeRankDiff(prev, curr, 1, 0);
   assert.equal(all.events.length, 2); // User25 & User20; TiedJitter suppressed!
   assert.ok(!all.events.some((e) => e.displayName === 'TiedJitter'));
+});
+
+test('buildDailyDigestStats aggregates sources and formats DingTalk daily digest card', () => {
+  const digest = buildDailyDigestStats(
+    '2026-12-31',
+    [
+      {
+        id: 1,
+        source_key: 'xiaomi',
+        source_name: '小米',
+        region: 'domestic',
+        board_period: '2026-12',
+        user_key: 'mi:1',
+        display_name: 'Aling',
+        old_rank: 2,
+        new_rank: 2,
+        old_score: 5000,
+        new_score: 8000,
+        delta_score: 3000,
+        detected_at: '2026-12-31T05:48:00Z',
+        notified_at: null,
+      },
+      {
+        id: 2,
+        source_key: 'xiaomi',
+        source_name: '小米',
+        region: 'domestic',
+        board_period: '2026-12',
+        user_key: 'mi:1',
+        display_name: 'Aling',
+        old_rank: 2,
+        new_rank: 2,
+        old_score: 8000,
+        new_score: 9200,
+        delta_score: 1200,
+        detected_at: '2026-12-31T05:50:00Z',
+        notified_at: null,
+      },
+      {
+        id: 3,
+        source_key: 'hackerone_quarter',
+        source_name: 'HackerOne 季度榜',
+        region: 'foreign',
+        board_period: '2026-Q4',
+        user_key: 'h1:1',
+        display_name: 'godiego',
+        old_rank: 2,
+        new_rank: 1,
+        old_score: 16000,
+        new_score: 17605,
+        delta_score: 1605,
+        detected_at: '2026-12-31T06:10:00Z',
+        notified_at: null,
+      },
+    ],
+    '2026-12-31T14:00:00Z',
+  );
+  assert.equal(digest.totalEvents, 3);
+  assert.equal(digest.domesticEvents, 2);
+  assert.equal(digest.foreignEvents, 1);
+  assert.equal(digest.activeSourcesCount, 2);
+  assert.equal(digest.totalDeltaScore, 5805);
+  assert.equal(digest.topSources[0].sourceKey, 'xiaomi');
+  assert.equal(digest.topSources[0].uniqueUsers, 1);
+  assert.equal(digest.topEvents[0].deltaScore, 3000);
+
+  const card = buildDingTalkDailyDigestPayload(digest) as any;
+  assert.equal(card.msgtype, 'actionCard');
+  assert.match(card.actionCard.title, /SRC每日榜单日报/);
+  assert.match(card.actionCard.text, /5,805/);
+  assert.match(card.actionCard.text, /Aling/);
 });

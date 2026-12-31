@@ -6,7 +6,12 @@ import {
   currentQuarterlyPeriods,
 } from './adapters';
 import { fetchCustomSourcePeriod } from './customAdapter';
-import { dispatchChannelNotification, matchesChannelFilter } from './notifier';
+import {
+  buildDailyDigestStats,
+  dispatchChannelNotification,
+  dispatchDailyDigest,
+  matchesChannelFilter,
+} from './notifier';
 import { computeRankDiff } from './diff';
 import type {
   ChannelFilter,
@@ -28,10 +33,22 @@ export async function initSrcRankWatch(): Promise<void> {
     id INTEGER PRIMARY KEY CHECK (id=1),
     enabled INTEGER NOT NULL DEFAULT 1,
     default_interval_seconds INTEGER NOT NULL DEFAULT 120,
+    daily_digest_enabled INTEGER NOT NULL DEFAULT 1,
+    daily_digest_hour INTEGER NOT NULL DEFAULT 22,
+    daily_digest_last_date TEXT NOT NULL DEFAULT '',
     worker_heartbeat TEXT,
     last_error TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
   )`);
+  await db.exec(
+    `ALTER TABLE src_rank_settings ADD COLUMN IF NOT EXISTS daily_digest_enabled INTEGER NOT NULL DEFAULT 1`,
+  );
+  await db.exec(
+    `ALTER TABLE src_rank_settings ADD COLUMN IF NOT EXISTS daily_digest_hour INTEGER NOT NULL DEFAULT 22`,
+  );
+  await db.exec(
+    `ALTER TABLE src_rank_settings ADD COLUMN IF NOT EXISTS daily_digest_last_date TEXT NOT NULL DEFAULT ''`,
+  );
   await db.exec(`CREATE TABLE IF NOT EXISTS src_rank_sources (
     source_key TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -154,6 +171,12 @@ export async function getSrcRankSettings(): Promise<SrcRankSettings> {
   return {
     enabled: Boolean(row.enabled),
     default_interval_seconds: Number(row.default_interval_seconds) || 120,
+    daily_digest_enabled: row.daily_digest_enabled === undefined ? true : Boolean(row.daily_digest_enabled),
+    daily_digest_hour:
+      row.daily_digest_hour === undefined || row.daily_digest_hour === null
+        ? 22
+        : Number(row.daily_digest_hour),
+    daily_digest_last_date: String(row.daily_digest_last_date || ''),
     worker_heartbeat: row.worker_heartbeat || null,
     last_error: row.last_error || '',
     updated_at: row.updated_at,
@@ -163,13 +186,120 @@ export async function getSrcRankSettings(): Promise<SrcRankSettings> {
 export async function saveSrcRankSettings(input: {
   enabled: boolean;
   default_interval_seconds: number;
+  daily_digest_enabled?: boolean;
+  daily_digest_hour?: number;
 }): Promise<SrcRankSettings> {
+  const cur = await getSrcRankSettings();
+  const digestEnabled =
+    input.daily_digest_enabled !== undefined ? input.daily_digest_enabled : cur.daily_digest_enabled;
+  const digestHour =
+    input.daily_digest_hour !== undefined ? input.daily_digest_hour : cur.daily_digest_hour;
   await db
     .prepare(
-      `UPDATE src_rank_settings SET enabled=?,default_interval_seconds=?,updated_at=?,last_error='' WHERE id=1`,
+      `UPDATE src_rank_settings
+       SET enabled=?,default_interval_seconds=?,daily_digest_enabled=?,daily_digest_hour=?,updated_at=?,last_error=''
+       WHERE id=1`,
     )
-    .run(input.enabled ? 1 : 0, input.default_interval_seconds, new Date().toISOString());
+    .run(
+      input.enabled ? 1 : 0,
+      input.default_interval_seconds,
+      digestEnabled ? 1 : 0,
+      digestHour,
+      new Date().toISOString(),
+    );
   return getSrcRankSettings();
+}
+
+export function beijingDateParts(now = new Date()): { dateStr: string; hour: number; dayStartUtcIso: string } {
+  const cst = new Date(now.getTime() + 8 * 3600_000);
+  const y = cst.getUTCFullYear();
+  const m = cst.getUTCMonth() + 1;
+  const d = cst.getUTCDate();
+  const hour = cst.getUTCHours();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const dateStr = `${y}-${pad(m)}-${pad(d)}`;
+  const startUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0) - 8 * 3600_000;
+  return { dateStr, hour, dayStartUtcIso: new Date(startUtcMs).toISOString() };
+}
+
+export async function sendDailySrcDigest(options: { force?: boolean } = {}): Promise<{
+  skipped: boolean;
+  dateStr: string;
+  totalEvents: number;
+  channelsSent: number;
+  errors: string[];
+}> {
+  const settings = await getSrcRankSettings();
+  const { dateStr, hour, dayStartUtcIso } = beijingDateParts();
+  if (!options.force) {
+    if (!settings.daily_digest_enabled || hour < settings.daily_digest_hour || settings.daily_digest_last_date === dateStr) {
+      return { skipped: true, dateStr, totalEvents: 0, channelsSent: 0, errors: [] };
+    }
+    // Atomically claim today's digest slot so restarts cannot duplicate-send
+    const claimed = await db
+      .prepare(
+        `UPDATE src_rank_settings SET daily_digest_last_date=? WHERE id=1 AND daily_digest_last_date<>?`,
+      )
+      .run(dateStr, dateStr);
+    if (!claimed.changes) {
+      return { skipped: true, dateStr, totalEvents: 0, channelsSent: 0, errors: [] };
+    }
+  }
+
+  const channels = (await listSrcRankChannels()).filter((c) => c.enabled);
+  const rawEvents = (await db
+    .prepare(
+      `SELECT e.*, s.name AS source_name, s.region
+       FROM src_rank_events e
+       JOIN src_rank_sources s ON s.source_key=e.source_key
+       WHERE e.detected_at >= ?
+       ORDER BY e.delta_score DESC, e.detected_at DESC`,
+    )
+    .all(dayStartUtcIso)) as any[];
+
+  const normalizedEvents = rawEvents.map((r) => ({
+    ...r,
+    id: Number(r.id),
+    old_rank: r.old_rank == null ? null : Number(r.old_rank),
+    new_rank: Number(r.new_rank),
+    old_score: Number(r.old_score),
+    new_score: Number(r.new_score),
+    delta_score: Number(r.delta_score),
+    region: r.region === 'foreign' ? 'foreign' : 'domestic',
+  }));
+
+  const nowIso = new Date().toISOString();
+  let channelsSent = 0;
+  const errors: string[] = [];
+
+  for (const ch of channels) {
+    const matched = normalizedEvents.filter((ev) => matchesChannelFilter(ch, ev.source_key, ev));
+    const digest = buildDailyDigestStats(dateStr, matched, nowIso);
+    try {
+      await dispatchDailyDigest(ch, digest);
+      channelsSent += 1;
+      await db
+        .prepare(`UPDATE src_rank_channels SET last_sent_at=?,last_error='' WHERE id=?`)
+        .run(nowIso, ch.id);
+    } catch (err) {
+      const msg = String((err as Error)?.message || err).slice(0, 300);
+      errors.push(`${ch.name}:${msg}`);
+      await db.prepare(`UPDATE src_rank_channels SET last_error=? WHERE id=?`).run(msg, ch.id);
+    }
+  }
+
+  if (options.force && channelsSent > 0) {
+    await db
+      .prepare(`UPDATE src_rank_settings SET daily_digest_last_date=? WHERE id=1`)
+      .run(dateStr);
+  }
+  return {
+    skipped: false,
+    dateStr,
+    totalEvents: normalizedEvents.length,
+    channelsSent,
+    errors,
+  };
 }
 
 export async function touchSrcRankHeartbeat(error = ''): Promise<void> {

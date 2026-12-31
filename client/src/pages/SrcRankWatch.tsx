@@ -33,6 +33,9 @@ import {
 type Settings = {
   enabled: boolean;
   default_interval_seconds: number;
+  daily_digest_enabled: boolean;
+  daily_digest_hour: number;
+  daily_digest_last_date: string;
   worker_heartbeat: string | null;
   last_error: string;
   updated_at: string;
@@ -574,6 +577,7 @@ export default function SrcRankWatch() {
   const [checkingKey, setCheckingKey] = useState('');
   const [savingKey, setSavingKey] = useState('');
   const [testingId, setTestingId] = useState<number | null>(null);
+  const [sendingDigest, setSendingDigest] = useState(false);
   const [editingVendorKey, setEditingVendorKey] = useState<string | null>(null);
   const [vendorSearch, setVendorSearch] = useState('');
 
@@ -730,21 +734,51 @@ export default function SrcRankWatch() {
     if (tab === 'config' && isAdmin) void loadAdminExtras();
   }, [tab, isAdmin, loadAdminExtras, version]);
 
-  async function toggleGlobal(enabled: boolean) {
+  async function updateSettings(patch: {
+    enabled?: boolean;
+    daily_digest_enabled?: boolean;
+    daily_digest_hour?: number;
+  }) {
+    const cur = eventsData?.settings;
+    if (!cur) return;
     setError('');
     setNotice('');
     try {
       await api('/api/src-rank/settings', {
         method: 'PUT',
         body: JSON.stringify({
-          enabled,
-          default_interval_seconds: eventsData?.settings?.default_interval_seconds || 120,
+          enabled: patch.enabled ?? cur.enabled,
+          default_interval_seconds: cur.default_interval_seconds || 120,
+          daily_digest_enabled: patch.daily_digest_enabled ?? cur.daily_digest_enabled,
+          daily_digest_hour: patch.daily_digest_hour ?? cur.daily_digest_hour,
         }),
       });
-      setNotice(enabled ? 'SRC 榜单后台巡检已启用。' : 'SRC 榜单后台巡检已暂停。');
+      setNotice('全局巡检与日报设置已保存。');
       setVersion((v) => v + 1);
     } catch (e) {
       setError(errorMessage(e));
+    }
+  }
+
+  async function sendDigestNow() {
+    setSendingDigest(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api<{
+        ok: boolean;
+        result: { dateStr: string; totalEvents: number; channelsSent: number; errors: string[] };
+      }>('/api/src-rank/digest/send', { method: 'POST' });
+      setNotice(
+        `今日日报（${res.result.dateStr}）已推送至 ${res.result.channelsSent} 个渠道，统计变动 ${res.result.totalEvents} 条${
+          res.result.errors.length ? `；部分失败：${res.result.errors.join('，')}` : ''
+        }。`,
+      );
+      setVersion((v) => v + 1);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSendingDigest(false);
     }
   }
 
@@ -1101,29 +1135,67 @@ export default function SrcRankWatch() {
         </Panel>
       </div>
 
-      {/* Admin global heartbeat bar */}
+      {/* Admin global heartbeat + daily digest bar */}
       {isAdmin && eventsData?.settings && (
         <Panel className="flex flex-wrap items-center justify-between gap-3 py-3">
-          <div className="flex items-center gap-2 text-xs text-slate-700">
-            <Activity
-              size={15}
-              className={workerRunning ? 'text-emerald-600' : 'text-amber-500'}
-            />
-            <span className="font-medium">
-              {eventsData.settings.enabled
-                ? workerRunning
-                  ? '后台巡检运行中'
-                  : '巡检已启用 · 等待后台心跳'
-                : '后台巡检已暂停'}
-            </span>
-            <span className="text-slate-400">最近心跳：{fmtTime(heartbeat)}</span>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-700">
+            <div className="flex items-center gap-2">
+              <Activity
+                size={15}
+                className={workerRunning ? 'text-emerald-600' : 'text-amber-500'}
+              />
+              <span className="font-medium">
+                {eventsData.settings.enabled
+                  ? workerRunning
+                    ? '后台巡检运行中'
+                    : '巡检已启用 · 等待后台心跳'
+                  : '后台巡检已暂停'}
+              </span>
+              <span className="text-slate-400">最近心跳：{fmtTime(heartbeat)}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 border-l border-slate-200 pl-3">
+              <label className="flex items-center gap-1.5 font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={eventsData.settings.daily_digest_enabled}
+                  onChange={(e) =>
+                    void updateSettings({ daily_digest_enabled: e.target.checked })
+                  }
+                />
+                每日汇总日报
+              </label>
+              <Select
+                aria-label="每日日报发送时间"
+                value={eventsData.settings.daily_digest_hour}
+                onChange={(e) =>
+                  void updateSettings({ daily_digest_hour: Number(e.target.value) })
+                }
+              >
+                {[8, 9, 12, 18, 20, 21, 22, 23].map((h) => (
+                  <option key={h} value={h}>
+                    每天 {String(h).padStart(2, '0')}:00
+                  </option>
+                ))}
+              </Select>
+              {eventsData.settings.daily_digest_last_date && (
+                <span className="text-slate-400">
+                  已发：{eventsData.settings.daily_digest_last_date}
+                </span>
+              )}
+            </div>
           </div>
-          <Btn
-            variant={eventsData.settings.enabled ? 'ghost' : 'primary'}
-            onClick={() => void toggleGlobal(!eventsData.settings!.enabled)}
-          >
-            {eventsData.settings.enabled ? '暂停全局巡检' : '启用全局巡检'}
-          </Btn>
+          <div className="flex flex-wrap items-center gap-2">
+            <Btn disabled={sendingDigest} onClick={() => void sendDigestNow()}>
+              <Send size={13} />
+              {sendingDigest ? '汇总发送中…' : '立即发今日日报'}
+            </Btn>
+            <Btn
+              variant={eventsData.settings.enabled ? 'ghost' : 'primary'}
+              onClick={() => void updateSettings({ enabled: !eventsData.settings!.enabled })}
+            >
+              {eventsData.settings.enabled ? '暂停全局巡检' : '启用全局巡检'}
+            </Btn>
+          </div>
         </Panel>
       )}
 

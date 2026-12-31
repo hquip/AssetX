@@ -109,6 +109,9 @@ export interface SrcRankChannelRow {
 export interface SrcRankSettings {
   enabled: boolean;
   default_interval_seconds: number;
+  daily_digest_enabled: boolean;
+  daily_digest_hour: number;
+  daily_digest_last_date: string;
   worker_heartbeat: string | null;
   last_error: string;
   updated_at: string;

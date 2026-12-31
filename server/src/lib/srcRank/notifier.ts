@@ -367,3 +367,298 @@ export async function dispatchChannelNotification(
     clearTimeout(timer);
   }
 }
+
+export interface DailyDigestData {
+  dateStr: string; // YYYY-MM-DD (Beijing time)
+  generatedAt: string;
+  totalEvents: number;
+  totalDeltaScore: number;
+  activeSourcesCount: number;
+  domesticEvents: number;
+  foreignEvents: number;
+  topSources: Array<{
+    sourceKey: string;
+    sourceName: string;
+    region: SourceRegion;
+    eventCount: number;
+    totalDelta: number;
+    uniqueUsers: number;
+  }>;
+  topEvents: Array<{
+    sourceName: string;
+    region: SourceRegion;
+    boardPeriod: string;
+    displayName: string;
+    oldRank: number | null;
+    newRank: number;
+    oldScore: number;
+    newScore: number;
+    deltaScore: number;
+  }>;
+}
+
+export function buildDailyDigestStats(
+  dateStr: string,
+  events: Array<
+    SrcRankEventRow & { source_name: string; region: SourceRegion }
+  >,
+  generatedAt = new Date().toISOString(),
+): DailyDigestData {
+  let totalDeltaScore = 0;
+  let domesticEvents = 0;
+  let foreignEvents = 0;
+
+  const bySource = new Map<
+    string,
+    {
+      sourceKey: string;
+      sourceName: string;
+      region: SourceRegion;
+      eventCount: number;
+      totalDelta: number;
+      users: Set<string>;
+    }
+  >();
+
+  for (const ev of events) {
+    totalDeltaScore += Number(ev.delta_score) || 0;
+    if (ev.region === 'foreign') foreignEvents += 1;
+    else domesticEvents += 1;
+
+    let bucket = bySource.get(ev.source_key);
+    if (!bucket) {
+      bucket = {
+        sourceKey: ev.source_key,
+        sourceName: ev.source_name || ev.source_key,
+        region: ev.region === 'foreign' ? 'foreign' : 'domestic',
+        eventCount: 0,
+        totalDelta: 0,
+        users: new Set<string>(),
+      };
+      bySource.set(ev.source_key, bucket);
+    }
+    bucket.eventCount += 1;
+    bucket.totalDelta += Number(ev.delta_score) || 0;
+    bucket.users.add(ev.user_key);
+  }
+
+  const topSources = [...bySource.values()]
+    .map((b) => ({
+      sourceKey: b.sourceKey,
+      sourceName: b.sourceName,
+      region: b.region,
+      eventCount: b.eventCount,
+      totalDelta: Number(b.totalDelta.toFixed(2)),
+      uniqueUsers: b.users.size,
+    }))
+    .sort((a, b) => b.eventCount - a.eventCount || b.totalDelta - a.totalDelta)
+    .slice(0, 8);
+
+  const topEvents = [...events]
+    .sort((a, b) => b.delta_score - a.delta_score || a.new_rank - b.new_rank)
+    .slice(0, 10)
+    .map((ev) => ({
+      sourceName: ev.source_name || ev.source_key,
+      region: ev.region === 'foreign' ? 'foreign' : ('domestic' as SourceRegion),
+      boardPeriod: ev.board_period,
+      displayName: ev.display_name,
+      oldRank: ev.old_rank,
+      newRank: ev.new_rank,
+      oldScore: ev.old_score,
+      newScore: ev.new_score,
+      deltaScore: ev.delta_score,
+    }));
+
+  return {
+    dateStr,
+    generatedAt,
+    totalEvents: events.length,
+    totalDeltaScore: Number(totalDeltaScore.toFixed(2)),
+    activeSourcesCount: bySource.size,
+    domesticEvents,
+    foreignEvents,
+    topSources,
+    topEvents,
+  };
+}
+
+export function buildDingTalkDailyDigestPayload(digest: DailyDigestData): Record<string, unknown> {
+  const title = `SRC每日榜单日报 · ${digest.dateStr}`;
+  const blocks: string[] = [
+    `### 📊 SRC 每日榜单日报 · ${digest.dateStr}`,
+    `> **变动总计**：${digest.totalEvents} 条（国内 ${digest.domesticEvents} / 国外 ${digest.foreignEvents}）\n>\n> **活跃平台**：${digest.activeSourcesCount} 家 ｜ **累计涨分**：+${fmtDisplayNum(
+      digest.totalDeltaScore,
+    )}\n>\n> **统计时间**：${formatBeijingTime(digest.generatedAt)}`,
+  ];
+
+  if (digest.totalEvents === 0) {
+    blocks.push(`---\n\n今日监控正常运行，暂未捕获到符合筛选条件的涨分变动。`);
+  } else {
+    if (digest.topSources.length > 0) {
+      const srcLines = digest.topSources.map((s, idx) => {
+        const tag = s.region === 'foreign' ? '[国外] ' : '';
+        return `${idx + 1}. **${tag}${s.sourceName}**：${s.eventCount} 次变动 / ${s.uniqueUsers} 人 / **+${fmtDisplayNum(
+          s.totalDelta,
+        )}**`;
+      });
+      blocks.push(`---\n\n#### 🏢 今日活跃 SRC 排行\n\n${srcLines.join('\n\n')}`);
+    }
+    if (digest.topEvents.length > 0) {
+      const evLines = digest.topEvents.map((ev, idx) => {
+        const medal = idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '🔹';
+        const periodLabel = formatBoardPeriodLabel(ev.boardPeriod);
+        return `${medal} **${ev.displayName}**（${ev.sourceName} ${periodLabel}） **+${fmtDisplayNum(
+          ev.deltaScore,
+        )}**\n\n名次：${formatRankChange(ev.oldRank, ev.newRank)} ｜ 积分：${fmtDisplayNum(
+          ev.oldScore,
+        )} → **${fmtDisplayNum(ev.newScore)}**`;
+      });
+      blocks.push(`---\n\n#### 🔥 今日高额涨分 Top ${digest.topEvents.length}\n\n${evLines.join('\n\n')}`);
+    }
+  }
+
+  return {
+    msgtype: 'actionCard',
+    actionCard: {
+      title,
+      text: blocks.join('\n\n'),
+      hideAvatar: '0',
+    },
+  };
+}
+
+export async function dispatchDailyDigest(
+  channel: SrcRankChannelRow,
+  digest: DailyDigestData,
+): Promise<void> {
+  let url = channel.webhook_url.trim();
+  let body: Record<string, unknown>;
+
+  if (channel.channel_type === 'dingtalk') {
+    if (channel.secret.trim()) {
+      const ts = Date.now();
+      const sign = signDingTalk(ts, channel.secret.trim());
+      url += (url.includes('?') ? '&' : '?') + `timestamp=${ts}&sign=${sign}`;
+    }
+    body = buildDingTalkDailyDigestPayload(digest);
+  } else if (channel.channel_type === 'feishu') {
+    const srcText = digest.topSources.length
+      ? digest.topSources
+          .map(
+            (s, i) =>
+              `${i + 1}. **${s.sourceName}**：${s.eventCount} 次 / ${s.uniqueUsers} 人 / <font color='green'>+${fmtDisplayNum(
+                s.totalDelta,
+              )}</font>`,
+          )
+          .join('\n')
+      : '今日暂无涨分变动';
+    const evText = digest.topEvents
+      .map(
+        (ev, i) =>
+          `${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : '🔹'} **${ev.displayName}**（${ev.sourceName} ${formatBoardPeriodLabel(
+            ev.boardPeriod,
+          )}） <font color='green'>**+${fmtDisplayNum(ev.deltaScore)}**</font>\n名次：${formatRankChange(
+            ev.oldRank,
+            ev.newRank,
+          )} ｜ 积分：${fmtDisplayNum(ev.oldScore)} → **${fmtDisplayNum(ev.newScore)}**`,
+      )
+      .join('\n\n');
+    const elements: Array<Record<string, unknown>> = [
+      {
+        tag: 'markdown',
+        content: `今日共捕获 **${digest.totalEvents}** 条涨分（国内 ${digest.domesticEvents} / 国外 ${digest.foreignEvents}），活跃 **${digest.activeSourcesCount}** 家，累计涨分 <font color='green'>**+${fmtDisplayNum(
+          digest.totalDeltaScore,
+        )}**</font>`,
+      },
+      { tag: 'hr' },
+      { tag: 'markdown', content: `**🏢 活跃 SRC 排行**\n${srcText}` },
+    ];
+    if (evText) {
+      elements.push({ tag: 'hr' }, { tag: 'markdown', content: `**🔥 今日高额涨分 Top ${digest.topEvents.length}**\n\n${evText}` });
+    }
+    elements.push({
+      tag: 'note',
+      elements: [{ tag: 'plain_text', content: `统计日期 ${digest.dateStr} ｜ ${formatBeijingTime(digest.generatedAt)}` }],
+    });
+    const payload: Record<string, unknown> = {
+      msg_type: 'interactive',
+      card: {
+        config: { wide_screen_mode: true },
+        header: {
+          template: 'blue',
+          title: { tag: 'plain_text', content: `📊 SRC 每日榜单日报 · ${digest.dateStr}` },
+        },
+        elements,
+      },
+    };
+    if (channel.secret.trim()) {
+      const ts = String(Math.floor(Date.now() / 1000));
+      payload.timestamp = ts;
+      payload.sign = signFeishu(ts, channel.secret.trim());
+    }
+    body = payload;
+  } else if (channel.channel_type === 'wecom') {
+    const lines = [
+      `### 📊 SRC 每日榜单日报 · ${digest.dateStr}`,
+      `> 变动总计：**${digest.totalEvents}** 条（国内 ${digest.domesticEvents} / 国外 ${digest.foreignEvents}）｜ 活跃 **${digest.activeSourcesCount}** 家 ｜ 累计 <font color="info">+${fmtDisplayNum(
+        digest.totalDeltaScore,
+      )}</font>`,
+      ...digest.topSources.map(
+        (s, i) => `${i + 1}. **${s.sourceName}**：${s.eventCount} 次 / +${fmtDisplayNum(s.totalDelta)}`,
+      ),
+      ...digest.topEvents.map(
+        (ev) =>
+          `- **${ev.displayName}**（${ev.sourceName}）<font color="info">+${fmtDisplayNum(ev.deltaScore)}</font> ${formatRankChange(
+            ev.oldRank,
+            ev.newRank,
+          )}`,
+      ),
+    ];
+    body = { msgtype: 'markdown', markdown: { content: lines.join('\n') } };
+  } else if (channel.channel_type === 'telegram') {
+    const lines = [
+      `📊 SRC 每日榜单日报 · ${digest.dateStr}`,
+      `变动：${digest.totalEvents} 条（国内 ${digest.domesticEvents} / 国外 ${digest.foreignEvents}）｜活跃：${digest.activeSourcesCount} 家｜涨分：+${fmtDisplayNum(
+        digest.totalDeltaScore,
+      )}`,
+      '',
+      ...digest.topEvents.map(
+        (ev, i) =>
+          `${i + 1}. ${ev.displayName} (${ev.sourceName}) +${fmtDisplayNum(ev.deltaScore)}`,
+      ),
+    ];
+    body = {
+      chat_id: channel.secret.trim() || undefined,
+      text: lines.join('\n'),
+      disable_web_page_preview: true,
+    };
+  } else {
+    body = { type: 'daily_digest', title: `SRC每日榜单日报 · ${digest.dateStr}`, digest };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`digest_http_${res.status}:${text.slice(0, 120)}`);
+    if (channel.channel_type === 'feishu' || channel.channel_type === 'dingtalk' || channel.channel_type === 'wecom') {
+      try {
+        const parsed = JSON.parse(text);
+        const code = parsed.code ?? parsed.errcode ?? parsed.StatusCode ?? 0;
+        if (Number(code) !== 0) {
+          throw new Error(`digest_api_code_${code}:${parsed.msg || parsed.errmsg || ''}`);
+        }
+      } catch (e) {
+        if ((e as Error).message.startsWith('digest_api_code_')) throw e;
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
