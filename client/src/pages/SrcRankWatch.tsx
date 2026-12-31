@@ -1227,6 +1227,8 @@ export default function SrcRankWatch() {
                     <option value="300">设为 5 分钟</option>
                     <option value="600">设为 10 分钟</option>
                     <option value="1800">设为 30 分钟</option>
+                    <option value="3600">设为 1 小时</option>
+                    <option value="86400">设为 1 天</option>
                   </Select>
                   <Select
                     aria-label="批量监测范围"
@@ -1714,6 +1716,8 @@ export default function SrcRankWatch() {
                           <option value={300}>5 分钟</option>
                           <option value={600}>10 分钟</option>
                           <option value={1800}>30 分钟</option>
+                          <option value={3600}>1 小时</option>
+                          <option value={86400}>1 天</option>
                         </Select>
                       </label>
                       {src.board_mode === 'monthly' && (
