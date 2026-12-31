@@ -1,5 +1,5 @@
 // Package portscan provides a TCP/UDP port scanner with banner grabbing,
-// nmap top-N port presets, per-host concurrency limiting and adaptive retries.
+// nmap top-N port presets, per-host concurrency limiting and adaptive concurrency.
 //
 // Design choices:
 //   - Portable TCP connect and UDP datagram scans. Raw SYN scans remain an
@@ -8,9 +8,7 @@
 //   - Per-host concurrency cap: each target IP/host is limited to a maximum of
 //     N simultaneous open connections to avoid tripping SYN-flood mitigations
 //     that would otherwise cause every subsequent port to RST.
-//   - Adaptive retries: a first-pass timeout (short, 1s) is followed by up to
-//     RetryPerPort retries with a longer timeout (3s) — same heuristic nmap
-//     uses as `--max-retries 2`.
+//   - The first attempt and any retry each wait up to 1.5s by default.
 //   - Banner grab: optional. When enabled, the scanner reads up to 256 bytes
 //     for a brief window after connect; many services (SSH, FTP, SMTP, MySQL,
 //     Redis MOTD-on-AUTH) volunteer a banner immediately, others stay silent.
@@ -21,6 +19,14 @@ import (
 	"time"
 
 	"github.com/hquip/agent_ai/pkg/models"
+)
+
+const (
+	DefaultConcurrency        = 500
+	DefaultPerHostConcurrency = 100
+	DefaultTimeout            = 1500 * time.Millisecond
+	DefaultRetryTimeout       = 1500 * time.Millisecond
+	DefaultRetryPerPort       = 1
 )
 
 // Config tunes a port-scan run. The zero value gets sane defaults via Normalize.
@@ -54,22 +60,21 @@ type Config struct {
 	// Concurrency caps the total number of in-flight TCP connect attempts
 	// across all targets. Defaults to 500.
 	Concurrency int `json:"concurrency" yaml:"concurrency"`
-	// AdaptiveConcurrency feeds timeout/reset/filtered ratios back into the
-	// worker gate. Concurrency remains the initial and maximum value unless
-	// MaxConcurrency is explicitly set.
+	// AdaptiveConcurrency adjusts the worker gate based on transport errors,
+	// not remote port states. MaxConcurrency defaults to Concurrency.
 	AdaptiveConcurrency bool `json:"adaptive_concurrency" yaml:"adaptive_concurrency"`
 	MinConcurrency      int  `json:"min_concurrency" yaml:"min_concurrency"`
 	MaxConcurrency      int  `json:"max_concurrency" yaml:"max_concurrency"`
 	// PerHostConcurrency caps simultaneous connections to a single target.
 	// Critical for avoiding RST cascades from SYN-flood mitigations.
-	// Defaults to 20.
+	// Defaults to 100.
 	PerHostConcurrency int `json:"per_host_concurrency" yaml:"per_host_concurrency"`
-	// Timeout is the first-attempt connection timeout. Defaults to 1s.
+	// Timeout is the first-attempt connection timeout. Defaults to 1.5s.
 	Timeout time.Duration `json:"timeout" yaml:"timeout"`
-	// RetryTimeout is the timeout used for retry attempts. Defaults to 3s.
+	// RetryTimeout is the timeout used for retry attempts. Defaults to 1.5s.
 	RetryTimeout time.Duration `json:"retry_timeout" yaml:"retry_timeout"`
-	// RetryPerPort is the number of retries on transient errors (timeout,
-	// reset, refused-with-icmp). Defaults to 2.
+	// RetryPerPort is the number of retries on transient errors. Zero disables
+	// retries; CLI and HTTP callers use DefaultRetryPerPort when unspecified.
 	RetryPerPort int `json:"retry_per_port" yaml:"retry_per_port"`
 	// GrabBanner enables banner grabbing on open ports. Defaults to true.
 	GrabBanner bool `json:"grab_banner" yaml:"grab_banner"`
@@ -118,7 +123,7 @@ func (c *Config) Normalize() {
 		c.Protocol = strings.Join(c.Protocols, ",")
 	}
 	if c.Concurrency <= 0 {
-		c.Concurrency = 500
+		c.Concurrency = DefaultConcurrency
 	}
 	if c.MaxConcurrency <= 0 {
 		c.MaxConcurrency = c.Concurrency
@@ -126,23 +131,23 @@ func (c *Config) Normalize() {
 	if c.MaxConcurrency < c.Concurrency {
 		c.MaxConcurrency = c.Concurrency
 	}
+	if c.PerHostConcurrency <= 0 {
+		c.PerHostConcurrency = DefaultPerHostConcurrency
+	}
 	if c.MinConcurrency <= 0 {
-		c.MinConcurrency = 1
+		c.MinConcurrency = min(50, max(1, c.Concurrency/4))
 	}
 	if c.MinConcurrency > c.MaxConcurrency {
 		c.MinConcurrency = c.MaxConcurrency
-	}
-	if c.PerHostConcurrency <= 0 {
-		c.PerHostConcurrency = 20
 	}
 	if c.MaxIPs <= 0 {
 		c.MaxIPs = 65536
 	}
 	if c.Timeout <= 0 {
-		c.Timeout = 1 * time.Second
+		c.Timeout = DefaultTimeout
 	}
 	if c.RetryTimeout <= 0 {
-		c.RetryTimeout = 3 * time.Second
+		c.RetryTimeout = DefaultRetryTimeout
 	}
 	if c.RetryPerPort < 0 {
 		c.RetryPerPort = 0

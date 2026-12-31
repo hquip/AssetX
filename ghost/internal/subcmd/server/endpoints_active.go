@@ -9,9 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +59,10 @@ func activeReqCtx(r *http.Request, requestedTimeoutSec int) (context.Context, co
 // runner proxy unchanged.
 func (s *server) activeNetworkCtx(r *http.Request, requestedTimeoutSec int, proxyOverride string) (context.Context, context.CancelFunc) {
 	ctx, cancel := activeReqCtx(r, requestedTimeoutSec)
+	return s.withActiveNetworkPolicy(ctx, proxyOverride), cancel
+}
+
+func (s *server) withActiveNetworkPolicy(ctx context.Context, proxyOverride string) context.Context {
 	appCfg := s.configSnapshot()
 	proxy := strings.TrimSpace(appCfg.Runner.Proxy)
 	if override := strings.TrimSpace(proxyOverride); override != "" {
@@ -70,7 +74,7 @@ func (s *server) activeNetworkCtx(r *http.Request, requestedTimeoutSec int, prox
 		Proxy:      proxy,
 		NoProxy:    policy.NoProxy,
 		DNSServers: appCfg.Runner.DNSServers,
-	}), cancel
+	})
 }
 
 // ---- /api/active/subbrute ----
@@ -233,7 +237,7 @@ type portscanReq struct {
 	PerHostConcurrency  int      `json:"per_host_concurrency"`
 	TimeoutMs           int      `json:"timeout_ms"`
 	RetryTimeoutMs      int      `json:"retry_timeout_ms"`
-	RetryPerPort        int      `json:"retry_per_port"`
+	RetryPerPort        *int     `json:"retry_per_port"`
 	GrabBanner          bool     `json:"grab_banner"`
 	BannerTimeoutMs     int      `json:"banner_timeout_ms"`
 	ServiceDetection    bool     `json:"service_detection"`
@@ -285,24 +289,13 @@ func (j *portscanJob) update(ev portscan.ProgressEvent) {
 	j.mu.Unlock()
 }
 
-func (j *portscanJob) finish(report *portscan.ScanReport, err error) {
+func (j *portscanJob) finish(report *portscan.ScanReport, status, errMsg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.FinishedAt = time.Now().UTC()
 	j.Report = report
-	if report != nil {
-		j.Results = filterPortscanResults(report.Results, j.IncludeNonOpen)
-	}
-	if err != nil {
-		j.Status = "error"
-		j.Error = err.Error()
-		return
-	}
-	if report != nil && report.Canceled {
-		j.Status = "canceled"
-		return
-	}
-	j.Status = "done"
+	j.Status = status
+	j.Error = errMsg
 }
 
 func filterPortscanResults(results []*portscan.Result, includeNonOpen bool) []*portscan.Result {
@@ -327,18 +320,17 @@ func portscanResultResumeKey(result *portscan.Result) string {
 	return strings.ToLower(fmt.Sprintf("%s|%s|%d", result.Transport, ip, result.Port))
 }
 
-func (s *server) persistPortscanJob(job *portscanJob, status, errMsg string) {
-	if !s.dbReady || job == nil {
-		return
+func (j *portscanJob) checkpoint() standalonePortscanCheckpoint {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return standalonePortscanCheckpoint{
+		Progress:  j.Progress,
+		Results:   j.Results, // Published entries are immutable; updates only append.
+		StartedAt: j.StartedAt,
 	}
-	job.mu.RLock()
-	snapshot := standalonePortscanCheckpoint{
-		Progress:  job.Progress,
-		Results:   append([]*portscan.Result(nil), job.Results...),
-		StartedAt: job.StartedAt,
-	}
-	jobID := job.ID
-	job.mu.RUnlock()
+}
+
+func persistPortscanCheckpoint(jobID string, snapshot standalonePortscanCheckpoint, status, errMsg string) {
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		log.Printf("[portscan checkpoint] marshal %s: %v", jobID, err)
@@ -369,15 +361,38 @@ func (s *server) persistPortscanJob(job *portscanJob, status, errMsg string) {
 
 func (s *server) runPortscanJob(job *portscanJob, scanner *portscan.Scanner, targets []string, ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
-	lastPersist := time.Now()
+	var persist func(standalonePortscanCheckpoint, string, string)
+	if s.dbReady {
+		persist = func(snapshot standalonePortscanCheckpoint, status, errMsg string) {
+			persistPortscanCheckpoint(job.ID, snapshot, status, errMsg)
+		}
+	}
+	job.run(ctx, scanner, targets, persist)
+}
+
+func (job *portscanJob) run(ctx context.Context, scanner *portscan.Scanner, targets []string, persist func(standalonePortscanCheckpoint, string, string)) {
+	var checkpoint, flushed chan struct{}
+	if persist != nil {
+		checkpoint = make(chan struct{}, 1)
+		flushed = make(chan struct{})
+		go func() {
+			defer close(flushed)
+			for range checkpoint {
+				persist(job.checkpoint(), "running", "")
+			}
+		}()
+	}
+	lastScheduled := time.Now()
 	report, runErr := scanner.RunReport(ctx, targets, func(ev portscan.ProgressEvent) {
 		job.update(ev)
-		if ev.Done == ev.Total || ev.Done%64 == 0 || time.Since(lastPersist) >= 2*time.Second {
-			s.persistPortscanJob(job, "running", "")
-			lastPersist = time.Now()
+		if checkpoint != nil && ev.Done != ev.Total && (ev.Done%64 == 0 || time.Since(lastScheduled) >= 2*time.Second) {
+			select {
+			case checkpoint <- struct{}{}:
+			default:
+			}
+			lastScheduled = time.Now()
 		}
 	})
-	job.finish(report, runErr)
 	status := "done"
 	errMsg := ""
 	if runErr != nil {
@@ -385,7 +400,12 @@ func (s *server) runPortscanJob(job *portscanJob, scanner *portscan.Scanner, tar
 	} else if report != nil && report.Canceled {
 		status = "canceled"
 	}
-	s.persistPortscanJob(job, status, errMsg)
+	if checkpoint != nil {
+		close(checkpoint)
+		<-flushed
+		persist(job.checkpoint(), status, errMsg)
+	}
+	job.finish(report, status, errMsg)
 }
 
 func (s *server) startRecoveredPortscan(cp core.TaskCheckpoint) error {
@@ -413,7 +433,7 @@ func (s *server) startRecoveredPortscan(cp core.TaskCheckpoint) error {
 	}
 	cfg.ResumeKeys = resumeKeys
 	cfg.ResumeResults = resumeResults
-	jobCtx, cancel := s.activeNetworkCtx(httptest.NewRequest(http.MethodPost, "/api/active/portscan", nil), envelope.Request.HardTimeoutSec, "")
+	jobCtx, cancel := s.asyncPortscanContext(envelope.Request.HardTimeoutSec)
 	startedAt := saved.StartedAt
 	if startedAt.IsZero() {
 		startedAt = cp.CreatedAt
@@ -500,6 +520,16 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 			return nil, portscan.Config{}, fmt.Errorf("invalid exclude_port_range: %w", err)
 		}
 	}
+	probeTimeout := func(ms int) time.Duration {
+		if ms <= 0 {
+			return 0
+		}
+		return time.Duration(maxInt(ms, 100)) * time.Millisecond
+	}
+	retryPerPort := portscan.DefaultRetryPerPort
+	if req.RetryPerPort != nil {
+		retryPerPort = *req.RetryPerPort
+	}
 	cfg := portscan.Config{
 		Protocol:            req.Protocol,
 		Protocols:           req.Protocols,
@@ -515,9 +545,9 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		MinConcurrency:      req.MinConcurrency,
 		MaxConcurrency:      req.MaxConcurrency,
 		PerHostConcurrency:  req.PerHostConcurrency,
-		Timeout:             time.Duration(maxInt(req.TimeoutMs, 100)) * time.Millisecond,
-		RetryTimeout:        time.Duration(maxInt(req.RetryTimeoutMs, 100)) * time.Millisecond,
-		RetryPerPort:        req.RetryPerPort,
+		Timeout:             probeTimeout(req.TimeoutMs),
+		RetryTimeout:        probeTimeout(req.RetryTimeoutMs),
+		RetryPerPort:        retryPerPort,
 		GrabBanner:          req.GrabBanner,
 		BannerTimeout:       time.Duration(maxInt(req.BannerTimeoutMs, 100)) * time.Millisecond,
 		ServiceDetection:    req.ServiceDetection,
@@ -527,6 +557,16 @@ func (s *server) validatePortscanRequest(req *portscanReq) ([]string, portscan.C
 		SkipResolve:         req.SkipResolve,
 	}
 	return targets, cfg, nil
+}
+
+func (s *server) asyncPortscanContext(requestedTimeoutSec int) (context.Context, context.CancelFunc) {
+	timeout := time.Hour
+	if requestedTimeoutSec > 0 {
+		seconds := min(int64(requestedTimeoutSec), math.MaxInt64/int64(time.Second))
+		timeout = time.Duration(seconds) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return s.withActiveNetworkPolicy(ctx, ""), cancel
 }
 
 func (s *server) handleActivePortscan(w http.ResponseWriter, r *http.Request) {
@@ -546,11 +586,7 @@ func (s *server) handleActivePortscan(w http.ResponseWriter, r *http.Request) {
 	}
 	scanner := portscan.New(cfg)
 	if req.Async {
-		hardTimeout := req.HardTimeoutSec
-		if hardTimeout <= 0 {
-			hardTimeout = activeMaxRuntimeSec
-		}
-		ctx, cancel := s.activeNetworkCtx(r.Clone(context.Background()), hardTimeout, "")
+		ctx, cancel := s.asyncPortscanContext(req.HardTimeoutSec)
 		job := &portscanJob{ID: randomID(), Status: "running", Targets: targets, IncludeNonOpen: req.IncludeNonOpen, StartedAt: time.Now().UTC(), cancel: cancel}
 		s.portscanMu.Lock()
 		if s.portscanJobs == nil {
@@ -576,7 +612,7 @@ func (s *server) handleActivePortscan(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		go s.runPortscanJob(job, scanner, targets, ctx, cancel)
-		writeJSON(w, http.StatusAccepted, map[string]any{"scan_id": job.ID, "status": job.Status, "targets": targets})
+		writeJSON(w, http.StatusAccepted, map[string]any{"scan_id": job.ID, "status": "running", "targets": targets})
 		return
 	}
 
@@ -632,14 +668,8 @@ func (s *server) handleActivePortscanStatus(w http.ResponseWriter, r *http.Reque
 		limit = 500
 	}
 	job.mu.RLock()
-	defer job.mu.RUnlock()
-	end := offset + limit
-	if end > len(job.Results) {
-		end = len(job.Results)
-	}
-	if offset > end {
-		offset = end
-	}
+	offset = min(offset, len(job.Results))
+	end := offset + min(limit, len(job.Results)-offset)
 	page := append([]*portscan.Result(nil), job.Results[offset:end]...)
 	response := map[string]any{
 		"scan_id": job.ID, "status": job.Status, "error": job.Error,
@@ -653,6 +683,7 @@ func (s *server) handleActivePortscanStatus(w http.ResponseWriter, r *http.Reque
 		response["hosts"] = job.Report.Hosts
 		response["duration_ms"] = job.Report.DurationMS
 	}
+	job.mu.RUnlock()
 	writeJSON(w, 200, response)
 }
 

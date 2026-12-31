@@ -1575,23 +1575,23 @@ body.theme-light #panel-active #psStats { background: #f6f8fa; border-color: #d0
       </div>
       <div>
         <label class="meta" style="font-size:11px; color:#888;">单主机并发</label>
-        <input id="psPerHost" type="number" value="20" min="1" max="200" style="width:100%;" />
+        <input id="psPerHost" type="number" value="100" min="1" max="200" style="width:100%;" />
       </div>
       <div>
         <label class="meta" style="font-size:11px; color:#888;">首次超时 (ms)</label>
-        <input id="psTimeoutMs" type="number" value="1000" min="100" max="30000" style="width:100%;" />
+        <input id="psTimeoutMs" type="number" value="1500" min="100" max="30000" style="width:100%;" />
       </div>
       <div>
         <label class="meta" style="font-size:11px; color:#888;">重试超时 (ms)</label>
-        <input id="psRetryTimeoutMs" type="number" value="3000" min="100" max="30000" style="width:100%;" />
+        <input id="psRetryTimeoutMs" type="number" value="1500" min="100" max="30000" style="width:100%;" />
       </div>
       <div>
         <label class="meta" style="font-size:11px; color:#888;">单端口重试次数</label>
-        <input id="psRetry" type="number" value="2" min="0" max="5" style="width:100%;" />
+        <input id="psRetry" type="number" value="1" min="0" max="5" style="width:100%;" />
       </div>
       <div>
-        <label class="meta" style="font-size:11px; color:#888;">硬超时（秒，0=默认）</label>
-        <input id="psHardTimeout" type="number" value="0" min="0" max="600" style="width:100%;" />
+        <label class="meta" style="font-size:11px; color:#888;">硬超时（秒，0=默认，异步默认 3600）</label>
+        <input id="psHardTimeout" type="number" value="0" min="0" style="width:100%;" />
       </div>
       <div style="display:flex; align-items:flex-end; gap:6px;">
         <label class="meta" style="font-size:11px; color:#888;"><input id="psBanner" type="checkbox" checked /> 抓取 banner</label>
@@ -1603,7 +1603,7 @@ body.theme-light #panel-active #psStats { background: #f6f8fa; border-color: #d0
         <label class="meta" style="font-size:11px; color:#888;" title="根据服务 banner、Server 和远程管理协议给出保守的系统线索"><input id="psOSFingerprint" type="checkbox" checked /> OS 线索</label>
       </div>
       <div style="display:flex; align-items:flex-end; gap:6px;">
-        <label class="meta" style="font-size:11px; color:#888;" title="根据超时、过滤和重置比例动态降低或恢复并发"><input id="psAdaptive" type="checkbox" checked /> 自适应并发</label>
+        <label class="meta" style="font-size:11px; color:#888;" title="根据传输错误比例调整并发，普通端口超时和过滤不降低并发"><input id="psAdaptive" type="checkbox" checked /> 自适应并发</label>
       </div>
       <div style="display:flex; align-items:flex-end; gap:6px;">
         <label class="meta" style="font-size:11px; color:#888;"><input id="psIncludeNonOpen" type="checkbox" /> 显示关闭/超时/过滤</label>
@@ -6400,6 +6400,12 @@ function renderPortscan(data, elapsedMs) {
   const eta = rate > 0 && total > done ? Math.ceil((total - done) / rate) : 0;
   $('#psStats').style.display = 'block';
   $('#psStats').textContent = `任务 ${done}/${total} · 开放 ${stats.open || 0} · 关闭 ${stats.closed || 0} · 超时 ${stats.timeout || 0} · 过滤 ${stats.filtered || 0} · open|filtered ${stats.open_filtered || 0} · reset ${stats.reset || 0} · ${rate.toFixed ? rate.toFixed(1) : rate} ports/s · 并发 ${stats.current_concurrency || 0}${eta ? ' · ETA ' + eta + 's' : ''}`;
+  if (elapsedMs !== undefined && data.status !== 'running') {
+    $('#psMsg').textContent = `[${data.status === 'canceled' ? 'STOP' : data.status === 'error' ? 'ERR' : 'OK'}] ${stats.open || 0} 个开放端口 / ${elapsedMs}ms${lastPortscan.length > 2000 ? ' · 表格显示最近 2000 条' : ''}`;
+  }
+}
+
+function renderPortscanResults() {
   const visible = lastPortscan.slice(-2000);
   $('#psBody').innerHTML = visible.map(r => {
     const state = r.state || 'open';
@@ -6422,9 +6428,6 @@ function renderPortscan(data, elapsedMs) {
   $('#psDownloadGrouped').disabled = lastPortscan.length === 0;
   $('#psDownloadCSV').disabled = lastPortscan.length === 0;
   $('#psDownloadHTML').disabled = lastPortscan.length === 0;
-  if (elapsedMs !== undefined && data.status !== 'running') {
-    $('#psMsg').textContent = `[${data.status === 'canceled' ? 'STOP' : data.status === 'error' ? 'ERR' : 'OK'}] ${stats.open || 0} 个开放端口 / ${elapsedMs}ms${lastPortscan.length > visible.length ? ' · 表格显示最近 2000 条' : ''}`;
-  }
 }
 
 async function pollPortscan(id, startedAt) {
@@ -6437,6 +6440,13 @@ async function pollPortscan(id, startedAt) {
     if (page.length) {
       lastPortscan.push(...page);
       offset += page.length;
+      renderPortscanResults();
+    }
+    if (!data.has_more && data.status !== 'running') {
+      renderPortscan(data, Date.now() - startedAt);
+      activePortscanID = '';
+      $('#psCancel').disabled = true;
+      return;
     }
     renderPortscan(data);
     const p = data.progress || {};
@@ -6445,12 +6455,6 @@ async function pollPortscan(id, startedAt) {
     const total = stats.total || p.total || 0;
     $('#psMsg').textContent = `[扫描中] ${done}/${total} · ${Math.round(stats.average_rate || p.rate || 0)} ports/s · ID ${id}`;
     if (data.has_more) continue;
-    if (data.status !== 'running') {
-      renderPortscan(data, Date.now() - startedAt);
-      activePortscanID = '';
-      $('#psCancel').disabled = true;
-      return;
-    }
     await new Promise(resolve => setTimeout(resolve, 600));
   }
 }
@@ -6468,12 +6472,11 @@ $('#psRun').onclick = async () => {
     max_ips: parseInt($('#psMaxIPs').value, 10) || 65536,
     concurrency: parseInt($('#psConcurrency').value, 10) || 500,
     max_concurrency: parseInt($('#psConcurrency').value, 10) || 500,
-    min_concurrency: Math.min(10, parseInt($('#psConcurrency').value, 10) || 500),
     adaptive_concurrency: $('#psAdaptive').checked,
-    per_host_concurrency: parseInt($('#psPerHost').value, 10) || 20,
-    timeout_ms: parseInt($('#psTimeoutMs').value, 10) || 1000,
-    retry_timeout_ms: parseInt($('#psRetryTimeoutMs').value, 10) || 3000,
-    retry_per_port: Math.max(0, Number.parseInt($('#psRetry').value, 10) || 0),
+    per_host_concurrency: parseInt($('#psPerHost').value, 10) || 100,
+    timeout_ms: parseInt($('#psTimeoutMs').value, 10) || 1500,
+    retry_timeout_ms: parseInt($('#psRetryTimeoutMs').value, 10) || 1500,
+    retry_per_port: Math.max(0, Number.parseInt($('#psRetry').value || '1', 10)),
     grab_banner: $('#psBanner').checked,
     banner_timeout_ms: 1500,
     service_detection: $('#psServiceDetection').checked,
@@ -6487,6 +6490,7 @@ $('#psRun').onclick = async () => {
   $('#psRun').disabled = true;
   $('#psStats').style.display = 'none';
   lastPortscan = [];
+  renderPortscanResults();
   try {
     const t0 = Date.now();
     const r = await fetch('/api/active/portscan', {
@@ -6503,6 +6507,7 @@ $('#psRun').onclick = async () => {
     } else {
       lastPortscan = data.results || [];
       data.status = data.truncated ? 'canceled' : 'done';
+      renderPortscanResults();
       renderPortscan(data, Date.now() - t0);
     }
   } catch (e) {

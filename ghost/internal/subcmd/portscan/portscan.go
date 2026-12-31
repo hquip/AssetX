@@ -88,12 +88,12 @@ func New() *cobra.Command {
 	cmd.Flags().StringSliceVar(&f.excludeIPs, "exclude-ip", nil, "排除 IP/主机/CIDR，可重复")
 	cmd.Flags().StringVar(&f.protocol, "protocol", "tcp", "扫描协议：tcp|udp|both")
 	cmd.Flags().IntVar(&f.maxIPs, "max-ips", 65536, "CIDR 展开和域名解析 IP 总上限")
-	cmd.Flags().IntVar(&f.concurrency, "concurrency", 500, "全局并发上限")
-	cmd.Flags().BoolVar(&f.adaptive, "adaptive", true, "根据失败率动态调整并发")
-	cmd.Flags().IntVar(&f.perHostConcurrency, "per-host", 20, "单主机并发上限（防触发 SYN-flood 防护）")
-	cmd.Flags().IntVar(&f.timeoutMs, "timeout", 1000, "首次连接超时（毫秒）")
-	cmd.Flags().IntVar(&f.retryTimeoutMs, "retry-timeout", 3000, "重试连接超时（毫秒）")
-	cmd.Flags().IntVar(&f.retryPerPort, "retry", 2, "单端口失败重试次数")
+	cmd.Flags().IntVar(&f.concurrency, "concurrency", portscan.DefaultConcurrency, "全局并发上限")
+	cmd.Flags().BoolVar(&f.adaptive, "adaptive", true, "根据传输错误比例动态调整并发")
+	cmd.Flags().IntVar(&f.perHostConcurrency, "per-host", portscan.DefaultPerHostConcurrency, "单主机并发上限（防触发 SYN-flood 防护）")
+	cmd.Flags().IntVar(&f.timeoutMs, "timeout", int(portscan.DefaultTimeout.Milliseconds()), "首次连接超时（毫秒）")
+	cmd.Flags().IntVar(&f.retryTimeoutMs, "retry-timeout", int(portscan.DefaultRetryTimeout.Milliseconds()), "重试连接超时（毫秒）")
+	cmd.Flags().IntVar(&f.retryPerPort, "retry", portscan.DefaultRetryPerPort, "单端口失败重试次数")
 	cmd.Flags().BoolVar(&f.noBanner, "no-banner", false, "禁用 banner 抓取")
 	cmd.Flags().IntVar(&f.bannerTimeoutMs, "banner-timeout", 1500, "banner 读取超时（毫秒）")
 	cmd.Flags().BoolVar(&f.serviceDetection, "service-detection", true, "启用 HTTP/TLS/数据库/远程服务识别")
@@ -145,10 +145,14 @@ func (f *flags) run(cmd *cobra.Command, args []string) error {
 	defer cancel()
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
-		<-sigCh
-		fmt.Fprintln(os.Stderr, "[!] 收到中断信号，停止扫描")
-		cancel()
+		select {
+		case <-ctx.Done():
+		case <-sigCh:
+			fmt.Fprintln(os.Stderr, "[!] 收到中断信号，停止扫描")
+			cancel()
+		}
 	}()
 
 	var lastDone int

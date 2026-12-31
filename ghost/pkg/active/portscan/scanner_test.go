@@ -11,6 +11,62 @@ import (
 	"time"
 )
 
+func TestScanConfigDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want Config
+	}{
+		{"zero value", Config{}, Config{Concurrency: 500, PerHostConcurrency: 100, MinConcurrency: 50, Timeout: 1500 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
+		{"low concurrency", Config{Concurrency: 3}, Config{Concurrency: 3, PerHostConcurrency: 100, MinConcurrency: 1, Timeout: 1500 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
+		{"concurrency below per-host limit", Config{Concurrency: 80}, Config{Concurrency: 80, PerHostConcurrency: 100, MinConcurrency: 20, Timeout: 1500 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
+		{"low per-host limit", Config{PerHostConcurrency: 5}, Config{Concurrency: 500, PerHostConcurrency: 5, MinConcurrency: 50, Timeout: 1500 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
+		{"explicit overrides", Config{Concurrency: 80, PerHostConcurrency: 6, MinConcurrency: 1, Timeout: time.Second, RetryTimeout: 3 * time.Second, RetryPerPort: 2}, Config{Concurrency: 80, PerHostConcurrency: 6, MinConcurrency: 1, Timeout: time.Second, RetryTimeout: 3 * time.Second, RetryPerPort: 2}},
+		{"negative retry count", Config{RetryPerPort: -1}, Config{Concurrency: 500, PerHostConcurrency: 100, MinConcurrency: 50, Timeout: 1500 * time.Millisecond, RetryTimeout: 1500 * time.Millisecond}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, want := tc.cfg, tc.want
+			got.Normalize()
+			if got.Concurrency != want.Concurrency || got.PerHostConcurrency != want.PerHostConcurrency ||
+				got.MinConcurrency != want.MinConcurrency || got.Timeout != want.Timeout ||
+				got.RetryTimeout != want.RetryTimeout || got.RetryPerPort != want.RetryPerPort {
+				t.Fatalf("unexpected scan defaults: %+v; want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestAdaptiveGateBackoff(t *testing.T) {
+	cfg := Config{AdaptiveConcurrency: true}
+	cfg.Normalize()
+	gate := newAdaptiveGate(cfg)
+	feedback := func(state string, n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			gate.feedback(&Result{State: state})
+		}
+	}
+	gate.feedback(nil)
+	for _, state := range []string{StateTimeout, StateFiltered, StateReset, StateOpenFiltered} {
+		feedback(state, 16*10)
+		if got := gate.current(); got != cfg.Concurrency {
+			t.Fatalf("state %s cut concurrency to %d, want %d", state, got, cfg.Concurrency)
+		}
+	}
+	feedback(StateError, 16)
+	if got := gate.current(); got != 375 {
+		t.Fatalf("transport error concurrency = %d, want 375", got)
+	}
+	feedback(StateError, 16*10)
+	if got := gate.current(); got != cfg.MinConcurrency {
+		t.Fatalf("transport error concurrency floor = %d, want %d", got, cfg.MinConcurrency)
+	}
+	feedback(StateClosed, 16)
+	if got := gate.current(); got <= cfg.MinConcurrency {
+		t.Fatalf("concurrency did not recover from %d: got %d", cfg.MinConcurrency, got)
+	}
+}
+
 // TestParseRange validates the textual port-spec parser.
 func TestParseRange(t *testing.T) {
 	cases := []struct {
@@ -319,16 +375,223 @@ func TestRunReportMergesDeterministicResumeResults(t *testing.T) {
 }
 
 func TestCIDRExpansionAndLimit(t *testing.T) {
-	ips, ok, truncated := expandCIDR("192.0.2.0/30", 4)
+	ips, ok, truncated := expandCIDR(context.Background(), "192.0.2.0/30", 4)
 	if !ok || truncated || len(ips) != 4 || ips[0] != "192.0.2.0" || ips[3] != "192.0.2.3" {
 		t.Fatalf("unexpected CIDR expansion: ok=%v truncated=%v ips=%v", ok, truncated, ips)
 	}
-	_, ok, truncated = expandCIDR("192.0.2.0/24", 10)
+	_, ok, truncated = expandCIDR(context.Background(), "192.0.2.0/24", 10)
 	if !ok || !truncated {
 		t.Fatalf("CIDR limit not enforced: ok=%v truncated=%v", ok, truncated)
 	}
 	host, port := splitHostExtraPort("192.0.2.0/24")
 	if host != "192.0.2.0/24" || port != 0 {
 		t.Fatalf("CIDR parsed as path: host=%q port=%d", host, port)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ips, ok, truncated := expandCIDR(ctx, "192.0.2.0/24", 10); len(ips) != 0 || !ok || truncated {
+		t.Fatalf("canceled CIDR expansion returned %v, %v, %v", ips, ok, truncated)
+	}
+}
+
+func TestStreamJobsRoundRobinAndResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	scanner := New(Config{SkipResolve: true, ResumeKeys: []string{"tcp|127.0.0.1|81", " TCP|127.0.0.1|81 "}})
+	ports, protocols := []int{80, 81}, []string{"tcp"}
+	hosts, total, skipped, err := scanner.planJobs(ctx, []string{"127.0.0.1:82", "127.0.0.2"}, ports, protocols)
+	if err != nil || total != 4 || skipped != 1 {
+		t.Fatalf("plan: total=%d skipped=%d err=%v", total, skipped, err)
+	}
+	jobs := make(chan scanJob, 2)
+	completed := make(chan *scanHost, 2)
+	go streamJobs(ctx, hosts, total, 1, ports, protocols, jobs, completed)
+	next := func(ip string, port int) scanJob {
+		t.Helper()
+		select {
+		case j := <-jobs:
+			if j.ip != ip || j.port != port {
+				t.Fatalf("got %s:%d, want %s:%d", j.ip, j.port, ip, port)
+			}
+			return j
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for job")
+			return scanJob{}
+		}
+	}
+	first := next("127.0.0.1", 80)
+	second := next("127.0.0.2", 80)
+	completed <- second.address
+	completed <- next("127.0.0.2", 81).address
+	completed <- first.address
+	completed <- next("127.0.0.1", 82).address
+	select {
+	case _, ok := <-jobs:
+		if ok {
+			t.Fatal("unexpected extra job")
+		}
+	case <-ctx.Done():
+		t.Fatal("job stream did not close")
+	}
+}
+
+func TestPortscanCanceledDuringPlanning(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	scanner := New(Config{PortPreset: "all"})
+	report, err := scanner.RunReport(ctx, []string{"192.0.2.0/24"}, nil)
+	if err != nil || report == nil || !report.Canceled || report.Stats.Completed != 0 {
+		t.Fatalf("canceled report: %+v, err=%v", report, err)
+	}
+}
+
+func TestResolveHostnamesConcurrentAndBounded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	names := make([]string, 40)
+	for i := range names {
+		names[i] = strconv.Itoa(i)
+	}
+	started := make(chan time.Duration, len(names))
+	done := make(chan error, 1)
+	go func() {
+		_, err := resolveHostnames(ctx, names, func(ctx context.Context, _ string) ([]string, error) {
+			deadline, _ := ctx.Deadline()
+			started <- time.Until(deadline)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		done <- err
+	}()
+	timeout := time.After(2 * time.Second)
+	for i := 0; i < 32; i++ {
+		select {
+		case remaining := <-started:
+			if remaining <= 0 || remaining > 5*time.Second {
+				t.Fatalf("unexpected lookup deadline: %v", remaining)
+			}
+		case <-timeout:
+			t.Fatal("lookups did not start concurrently")
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled || len(started) != 0 {
+			t.Fatalf("unexpected error or extra lookups: %v, %d", err, len(started))
+		}
+	case <-timeout:
+		t.Fatal("lookups did not stop on cancellation")
+	}
+}
+
+func TestCancelEstablishedTCPBannerRead(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	scanner := New(Config{Ports: []int{listener.Addr().(*net.TCPAddr).Port}, GrabBanner: true, BannerTimeout: 30 * time.Second})
+	done := make(chan *ScanReport, 1)
+	go func() {
+		report, _ := scanner.RunReport(ctx, []string{"127.0.0.1"}, nil)
+		done <- report
+	}()
+	if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Accept can return before the client finishes dialing. Keep the socket
+	// silent and give the client time to enter the banner read.
+	select {
+	case <-done:
+		t.Fatal("probe returned before cancellation")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case report := <-done:
+		if report == nil || !report.Canceled {
+			t.Fatalf("expected canceled report, got %+v", report)
+		}
+		if report.Stats.Total != 1 || report.Stats.Completed != 1 || report.Stats.Open != 1 || report.Stats.Canceled != 0 ||
+			len(report.Results) != 1 || report.Results[0].State != StateOpen || report.Results[0].Transport != "tcp" {
+			t.Fatalf("cancellation lost the confirmed TCP port: stats=%+v results=%+v", report.Stats, report.Results)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not interrupt the banner read")
+	}
+}
+
+func TestPortscanCancelEstablishedUDPRead(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	scanner := New(Config{Protocol: "udp", Ports: []int{conn.LocalAddr().(*net.UDPAddr).Port}, Timeout: 30 * time.Second})
+	done := make(chan *ScanReport, 1)
+	progress := make(chan ProgressEvent, 1)
+	go func() {
+		report, _ := scanner.RunReport(ctx, []string{"127.0.0.1"}, func(ev ProgressEvent) { progress <- ev })
+		done <- report
+	}()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.ReadFromUDP(make([]byte, 512)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case report := <-done:
+		if report == nil || !report.Canceled {
+			t.Fatalf("expected canceled report, got %+v", report)
+		}
+		if report.Stats.Total != 1 || report.Stats.Canceled != 1 || report.Stats.Completed != 0 || report.Stats.Filtered != 0 || len(report.Results) != 0 || len(progress) != 0 {
+			t.Fatalf("canceled UDP probe appeared as a completed result: stats=%+v results=%+v", report.Stats, report.Results)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not interrupt the UDP read")
+	}
+}
+
+func TestCancelHTTPFingerprintRead(t *testing.T) {
+	requestStarted := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(requestStarted)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	address := server.Listener.Addr().(*net.TCPAddr)
+	scanner := New(Config{ServiceProbeTimeout: 30 * time.Second})
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := scanner.probeHTTP(ctx, "localhost", address.IP.String(), address.Port, "")
+		done <- ok
+	}()
+	select {
+	case <-requestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTP probe did not start")
+	}
+	cancel()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("unexpected fingerprint after cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not interrupt HTTP fingerprint reading")
 	}
 }

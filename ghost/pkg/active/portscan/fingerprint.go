@@ -128,6 +128,8 @@ func (s *Scanner) probeTLS(ctx context.Context, host, ip string, port int, curre
 		return serviceProbe{}, false
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	_ = conn.SetDeadline(deadlineFromNow(s.cfg.ServiceProbeTimeout))
 	serverName := strings.Trim(host, "[]")
 	if net.ParseIP(serverName) != nil {
@@ -162,6 +164,8 @@ func (s *Scanner) probeHTTP(ctx context.Context, host, ip string, port int, curr
 		return serviceProbe{}, false
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	_ = conn.SetDeadline(deadlineFromNow(s.cfg.ServiceProbeTimeout))
 	hostHeader := strings.TrimSpace(host)
 	if hostHeader == "" {
@@ -216,6 +220,8 @@ func (s *Scanner) probeApplication(ctx context.Context, host, ip string, port in
 		return serviceProbe{}, false
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	_ = conn.SetDeadline(deadlineFromNow(s.cfg.ServiceProbeTimeout))
 	if _, err := conn.Write(payload); err != nil {
 		return serviceProbe{}, false
@@ -238,6 +244,8 @@ func (s *Scanner) probeBinaryPrefix(ctx context.Context, ip string, port int, pa
 		return serviceProbe{}, false
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	_ = conn.SetDeadline(deadlineFromNow(s.cfg.ServiceProbeTimeout))
 	if _, err := conn.Write(payload); err != nil {
 		return serviceProbe{}, false
