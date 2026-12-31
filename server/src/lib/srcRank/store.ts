@@ -408,7 +408,10 @@ export async function checkSrcRankSource(
           const matched = insertedEvents.filter((ev) => matchesChannelFilter(ch, sourceKey, ev));
           if (matched.length === 0) continue;
           try {
-            await dispatchChannelNotification(ch, sourceRow.name, period, matched, nowIso);
+            await dispatchChannelNotification(ch, sourceRow.name, period, matched, nowIso, {
+              siteUrl: sourceRow.site_url,
+              region: sourceRow.region,
+            });
             summary.notified += 1;
             for (const ev of matched) sentIds.add(ev.id);
             await db

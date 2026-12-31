@@ -618,6 +618,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
           },
         ],
         now,
+        { siteUrl: 'https://sec.xiaomi.com/hero', region: 'domestic' },
       );
       return { ok: true };
     } catch (err) {
@@ -655,6 +656,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
           },
         ],
         now,
+        { siteUrl: 'https://sec.xiaomi.com/hero', region: 'domestic' },
       );
       await db
         .prepare(`UPDATE src_rank_channels SET last_sent_at=?,last_error='' WHERE id=?`)

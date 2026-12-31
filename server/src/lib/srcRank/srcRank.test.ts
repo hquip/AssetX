@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { currentMonthlyPeriods, parseScore } from './adapters';
 import { computeRankDiff } from './diff';
 import {
+  buildDingTalkPayload,
   buildFeishuPayload,
   buildNotificationMarkdown,
   formatBoardPeriodLabel,
@@ -146,6 +147,19 @@ test('buildFeishuPayload formats card matching screenshot and signs when secret 
   assert.equal(card.msg_type, 'interactive');
   assert.equal(card.card.header.template, 'red');
   assert.ok(typeof card.sign === 'string' && card.sign.length > 20);
+
+  const dtCard = buildDingTalkPayload(
+    '小米',
+    '2026-11',
+    [{ display_name: 'Zhou_Hao_PolyU', old_rank: 4, new_rank: 1, old_score: 2500, new_score: 10000, delta_score: 7500 }],
+    '2026-12-31T01:59:31Z',
+    { siteUrl: 'https://sec.xiaomi.com/hero', region: 'domestic' },
+  ) as any;
+  assert.equal(dtCard.msgtype, 'actionCard');
+  assert.equal(dtCard.actionCard.singleTitle, '查看官方榜单 →');
+  assert.match(dtCard.actionCard.text, /🥇 \*\*Zhou_Hao_PolyU\*\*/);
+  assert.match(dtCard.actionCard.text, /\+7,500/);
+  assert.match(dtCard.actionCard.text, /↑3/);
 
   const ch: SrcRankChannelRow = {
     id: 1,
