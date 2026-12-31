@@ -556,6 +556,216 @@ const meituanAdapter: SrcRankAdapter = {
   },
 };
 
+/** 8c. 快手 KwaiSRC（月榜，免登录 + Referer） */
+const kuaishouAdapter: SrcRankAdapter = {
+  sourceKey: 'kuaishou',
+  name: '快手',
+  vendorKeywords: ['快手', 'kuaishou', 'kwaisrc'],
+  boardMode: 'monthly',
+  defaultIntervalSeconds: 120,
+  siteUrl: 'https://security.kuaishou.com/honor',
+  async fetchPeriod(period, signal) {
+    const { year, month } = parsePeriod(period);
+    const items: RankEntry[] = [];
+    for (let page = 1; page <= 5; page++) {
+      const url = `https://security.kuaishou.com/api/user/ranking/whitehat2?type=month&year=${year}&month=${month}&page=${page}`;
+      const res = await fetchJson<any>(
+        url,
+        {
+          Referer: 'https://security.kuaishou.com/honor',
+          Origin: 'https://security.kuaishou.com',
+        },
+        signal,
+      );
+      if (res?.success !== 1) throw new Error(`kuaishou_code_${res?.success}`);
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      for (const r of rows) {
+        const nick = String(r.name || '').trim();
+        if (!nick) continue;
+        items.push({
+          userKey:
+            r.whitehat_ks_id != null
+              ? `ks:${String(r.whitehat_ks_id)}`
+              : `ks:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank: items.length + 1,
+          score: parseScore(r.gongxian ?? r.rank),
+          teamName: r.team_name ? String(r.team_name).trim() : undefined,
+        });
+      }
+      if (rows.length < 10) break;
+    }
+    return dedupeEntries(items);
+  },
+};
+
+/** 8d. 爱奇艺 71SRC（月榜，自动拉取匿名 bootstrap token，无需用户登录） */
+const iqiyiAdapter: SrcRankAdapter = {
+  sourceKey: 'iqiyi',
+  name: '爱奇艺',
+  vendorKeywords: ['爱奇艺', 'iqiyi', '71src'],
+  boardMode: 'monthly',
+  defaultIntervalSeconds: 300,
+  siteUrl: 'https://security.iqiyi.com/#honour',
+  async fetchPeriod(period, signal) {
+    const { year, month, lastDay } = parsePeriod(period);
+    const mm = String(month).padStart(2, '0');
+    const dd = String(lastDay).padStart(2, '0');
+
+    // Step 1: Anonymous guest token bootstrap
+    const bootRes = await fetch('https://security.iqiyi.com/api/auth/bootstrap?_nc=20260730', {
+      headers: {
+        'User-Agent': UA,
+        Referer: 'https://security.iqiyi.com/',
+        Accept: 'application/json, text/plain, */*',
+      },
+      signal,
+    });
+    if (!bootRes.ok) throw new Error(`iqiyi_boot_http_${bootRes.status}`);
+    const rawCookies =
+      typeof (bootRes.headers as any).getSetCookie === 'function'
+        ? ((bootRes.headers as any).getSetCookie() as string[])
+        : [bootRes.headers.get('set-cookie') || ''];
+    const cookieHeader = rawCookies
+      .map((c) => c.split(';')[0].trim())
+      .filter(Boolean)
+      .join('; ');
+    if (!cookieHeader) throw new Error('iqiyi_boot_no_cookie');
+
+    // Step 2: Query monthly scoreRank with anonymous guest cookie
+    const qs = new URLSearchParams({
+      bugMainType: '0',
+      startTime: `${year}-${mm}-01 00:00:00`,
+      endTime: `${year}-${mm}-${dd} 23:59:59`,
+      _nc: '20260730',
+    });
+    const res = await fetchJson<any>(
+      `https://security.iqiyi.com/api/bug/scoreRank?${qs.toString()}`,
+      {
+        Referer: 'https://security.iqiyi.com/',
+        Cookie: cookieHeader,
+      },
+      signal,
+    );
+    if (res?.code !== 0) throw new Error(`iqiyi_code_${res?.code}`);
+    const rows = Array.isArray(res?.data) ? res.data : [];
+    const items: RankEntry[] = rows
+      .map((r: any, idx: number) => {
+        const nick = String(r.nickName || '').trim();
+        if (!nick) return null;
+        const team = String(r.group || '').trim();
+        return {
+          userKey: `iqiyi:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank: Number(r.rank) || idx + 1,
+          score: parseScore(r.rankScore),
+          teamName: team && team !== '-' ? team : undefined,
+        } as RankEntry;
+      })
+      .filter(Boolean) as RankEntry[];
+    return dedupeEntries(items);
+  },
+};
+
+/** 8e. 贝壳 KeSRC（月榜，POST JSON 免登录） */
+const keAdapter: SrcRankAdapter = {
+  sourceKey: 'ke',
+  name: '贝壳',
+  vendorKeywords: ['贝壳', 'ke', 'kesrc', '链家'],
+  boardMode: 'monthly',
+  defaultIntervalSeconds: 300,
+  siteUrl: 'https://security.ke.com/rank',
+  async fetchPeriod(period, signal) {
+    const { year, month } = parsePeriod(period);
+    const items: RankEntry[] = [];
+    for (let page = 1; page <= 5; page++) {
+      const res = await fetchJsonPost<any>(
+        'https://security.ke.com/api/rank/list',
+        { type: 'score', delta: 'month', year, month, page },
+        {
+          Referer: 'https://security.ke.com/rank',
+          Origin: 'https://security.ke.com',
+        },
+        signal,
+      );
+      if (res?.code !== 200) throw new Error(`ke_code_${res?.code}`);
+      const rows = Array.isArray(res?.data?.list) ? res.data.list : [];
+      for (const r of rows) {
+        const nick = String(r.name || '').trim();
+        if (!nick) continue;
+        items.push({
+          userKey: `ke:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank: Number(r.no) || items.length + 1,
+          score: parseScore(r.value),
+        });
+      }
+      const total = Number(res?.data?.total || 0);
+      if (rows.length === 0 || items.length >= total) break;
+    }
+    return dedupeEntries(items);
+  },
+};
+
+/** 8f. 华为安全奖励计划（季度榜 & 总榜，免登录公开接口） */
+function makeHuaweiAdapter(opts: {
+  sourceKey: string;
+  name: string;
+  boardMode: 'quarterly' | 'total';
+}): SrcRankAdapter {
+  return {
+    sourceKey: opts.sourceKey,
+    name: opts.name,
+    vendorKeywords: ['华为', 'huawei'],
+    boardMode: opts.boardMode,
+    defaultIntervalSeconds: 300,
+    siteUrl: 'https://bugbounty.huawei.com/#/ranking',
+    async fetchPeriod(period, signal) {
+      let url = 'https://bugbounty.huawei.com/rest.root/ranking/list?type=0';
+      if (opts.boardMode === 'quarterly') {
+        const { year, quarter } = parseQuarterPeriod(period);
+        const startMonth0 = (quarter - 1) * 3;
+        const startMs = Date.UTC(year, startMonth0, 1, 0, 0, 0) - 8 * 3600_000;
+        const endMs = Date.UTC(year, startMonth0 + 3, 1, 0, 0, 0) - 8 * 3600_000;
+        url = `https://bugbounty.huawei.com/rest.root/ranking/list?startTime=${startMs}&endTime=${endMs}&type=0`;
+      }
+      const rows = await fetchJson<any>(
+        url,
+        { Referer: 'https://bugbounty.huawei.com/' },
+        signal,
+      );
+      if (!Array.isArray(rows)) throw new Error('huawei_invalid_payload');
+      const items: RankEntry[] = [];
+      for (let i = 0; i < rows.length && items.length < 100; i++) {
+        const r = rows[i];
+        const nick = String(r.displayName || '').trim();
+        if (!nick || nick === '匿名用户' || nick.toLowerCase() === 'anonymous') continue;
+        const team = String(r.team || '').trim();
+        items.push({
+          userKey: `hw:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank: Number(r.ranking) || i + 1,
+          score: parseScore(r.donate),
+          teamName: team && team !== '-' ? team : undefined,
+        });
+      }
+      return dedupeEntries(items);
+    },
+  };
+}
+
+const huaweiQuarterAdapter = makeHuaweiAdapter({
+  sourceKey: 'huawei',
+  name: '华为 季度榜',
+  boardMode: 'quarterly',
+});
+
+const huaweiAllAdapter = makeHuaweiAdapter({
+  sourceKey: 'huawei_all',
+  name: '华为 总榜',
+  boardMode: 'total',
+});
+
 /** Shared helper for ThinkPHP SRC hall tables (/index.php?m=&c=hall&a=index) */
 function makeThinkPhpHallAdapter(opts: {
   sourceKey: string;
@@ -965,6 +1175,11 @@ export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   bytedanceAdapter,
   tencentAdapter,
   meituanAdapter,
+  kuaishouAdapter,
+  iqiyiAdapter,
+  keAdapter,
+  huaweiQuarterAdapter,
+  huaweiAllAdapter,
   jdAdapter,
   baiduAdapter,
   ctripAdapter,
