@@ -296,7 +296,7 @@ function ChannelCreateForm({
   onError: (msg: string) => void;
 }) {
   const [name, setName] = useState('SRC 榜单通知');
-  const [channelType, setChannelType] = useState<ChannelItem['channel_type']>('feishu');
+  const [channelType, setChannelType] = useState<ChannelItem['channel_type']>('dingtalk');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [secret, setSecret] = useState('');
   const [minDelta, setMinDelta] = useState('0');
@@ -304,13 +304,42 @@ function ChannelCreateForm({
   const [users, setUsers] = useState('');
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [localMsg, setLocalMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  async function testDraft() {
+    if (!webhookUrl.trim()) {
+      setLocalMsg({ ok: false, text: '请先填写完整的 Webhook URL（以 https:// 开头）。' });
+      return;
+    }
+    setTesting(true);
+    setLocalMsg(null);
+    onError('');
+    try {
+      await api('/api/src-rank/channels/test-draft', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim() || '测试渠道',
+          channel_type: channelType,
+          webhook_url: webhookUrl.trim(),
+          secret: secret.trim(),
+        }),
+      });
+      setLocalMsg({ ok: true, text: '测试消息已发送成功！请到群里确认收到后点击「保存推送渠道」。' });
+    } catch (e) {
+      setLocalMsg({ ok: false, text: errorMessage(e) });
+    } finally {
+      setTesting(false);
+    }
+  }
 
   async function submit() {
     if (!name.trim() || !webhookUrl.trim()) {
-      onError('请填写渠道名称和 Webhook 地址。');
+      setLocalMsg({ ok: false, text: '请填写渠道名称和 Webhook URL。' });
       return;
     }
     setCreating(true);
+    setLocalMsg(null);
     onError('');
     try {
       const watchUsers = users
@@ -339,9 +368,10 @@ function ChannelCreateForm({
       setMaxRank('0');
       setUsers('');
       setSelectedKeys([]);
+      setLocalMsg({ ok: true, text: '推送渠道已保存并启用！上方列表可随时点击「测试推送」或删除。' });
       await onCreated();
     } catch (e) {
-      onError(errorMessage(e));
+      setLocalMsg({ ok: false, text: errorMessage(e) });
     } finally {
       setCreating(false);
     }
@@ -356,7 +386,13 @@ function ChannelCreateForm({
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <label className="space-y-1 text-xs text-slate-600">
           <div>渠道名称</div>
-          <Field value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：飞书 SRC 通报群" />
+          <Field
+            name="src-rank-ch-name"
+            autoComplete="off"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="例如：钉钉 SRC 监测群"
+          />
         </label>
         <label className="space-y-1 text-xs text-slate-600">
           <div>通知类型</div>
@@ -364,9 +400,9 @@ function ChannelCreateForm({
             value={channelType}
             onChange={(e) => setChannelType(e.target.value as ChannelItem['channel_type'])}
           >
+            <option value="dingtalk">钉钉群机器人</option>
             <option value="feishu">飞书自定义机器人卡片</option>
             <option value="wecom">企业微信群机器人</option>
-            <option value="dingtalk">钉钉群机器人</option>
             <option value="telegram">Telegram Bot sendMessage URL</option>
             <option value="webhook">自定义 JSON Webhook</option>
           </Select>
@@ -389,26 +425,39 @@ function ChannelCreateForm({
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="space-y-1 text-xs text-slate-600">
-          <div>Webhook URL</div>
+          <div>Webhook URL *</div>
           <Field
+            name="src-rank-webhook-url"
+            autoComplete="off"
             value={webhookUrl}
             onChange={(e) => setWebhookUrl(e.target.value)}
-            placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+            placeholder={
+              channelType === 'dingtalk'
+                ? 'https://oapi.dingtalk.com/robot/send?access_token=...'
+                : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
+            }
           />
         </label>
         <label className="space-y-1 text-xs text-slate-600">
-          <div>{channelType === 'telegram' ? 'Telegram Chat ID' : '签名密钥 Secret（飞书/钉钉可选）'}</div>
+          <div>{channelType === 'telegram' ? 'Telegram Chat ID' : '签名密钥 Secret（飞书/钉钉加签必填，关键词模式留空）'}</div>
           <Field
-            type="password"
+            name="src-rank-webhook-secret"
+            autoComplete="off"
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
-            placeholder="未开启加签可留空"
+            placeholder={channelType === 'dingtalk' ? 'SEC...（如选加签则填，选关键词留空）' : '未开启加签可留空'}
           />
         </label>
       </div>
       <label className="block space-y-1 text-xs text-slate-600">
         <div>仅关注指定白帽子（可选，逗号分隔；留空推送所有涨分人员）</div>
-        <Field value={users} onChange={(e) => setUsers(e.target.value)} placeholder="例如：Secx, Zhou_Hao_PolyU" />
+        <Field
+          name="src-rank-watch-users"
+          autoComplete="off"
+          value={users}
+          onChange={(e) => setUsers(e.target.value)}
+          placeholder="例如：Secx, Zhou_Hao_PolyU"
+        />
       </label>
       <div className="space-y-1 text-xs text-slate-600">
         <div>限定推送平台（全不选表示监控全部启用平台）</div>
@@ -429,11 +478,23 @@ function ChannelCreateForm({
           ))}
         </div>
       </div>
-      <div>
-        <Btn variant="primary" disabled={creating} onClick={() => void submit()}>
-          <Plus size={14} />
-          {creating ? '保存中…' : '添加推送渠道'}
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Btn disabled={testing || creating} onClick={() => void testDraft()}>
+          <Send size={14} />
+          {testing ? '测试发送中…' : '先测试推送'}
         </Btn>
+        <Btn variant="primary" disabled={creating || testing} onClick={() => void submit()}>
+          <Plus size={14} />
+          {creating ? '保存中…' : '保存推送渠道'}
+        </Btn>
+        {localMsg && (
+          <span
+            role="status"
+            className={`text-xs ${localMsg.ok ? 'text-emerald-700' : 'text-rose-600'}`}
+          >
+            {localMsg.text}
+          </span>
+        )}
       </div>
     </div>
   );

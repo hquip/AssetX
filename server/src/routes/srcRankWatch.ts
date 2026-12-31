@@ -548,6 +548,60 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     return { ok: true };
   });
 
+  app.post('/api/src-rank/channels/test-draft', { preHandler: requireAdmin }, async (req, reply) => {
+    const body = z
+      .object({
+        name: z.string().trim().max(80).optional().default('测试渠道'),
+        channel_type: z.enum(['feishu', 'wecom', 'dingtalk', 'telegram', 'webhook']),
+        webhook_url: z.string().trim().min(8).max(1000),
+        secret: z.string().max(512).optional().default(''),
+      })
+      .parse(req.body || {});
+    const webhookUrl = assertSafePublicUrl(body.webhook_url, 'Webhook URL');
+    const now = new Date().toISOString();
+    const samplePeriod = currentMonthlyPeriods(0)[0];
+    try {
+      await dispatchChannelNotification(
+        {
+          id: 0,
+          name: body.name || '测试渠道',
+          channel_type: body.channel_type,
+          webhook_url: webhookUrl,
+          secret: body.secret || '',
+          enabled: true,
+          filter: {},
+          last_sent_at: null,
+          last_error: '',
+          created_at: now,
+          updated_at: now,
+        },
+        '测试通知 · 小米',
+        samplePeriod,
+        [
+          {
+            id: 0,
+            source_key: 'xiaomi',
+            board_period: samplePeriod,
+            user_key: 'test',
+            display_name: 'Demo_WhiteHat',
+            old_rank: 17,
+            new_rank: 11,
+            old_score: 2402,
+            new_score: 3402,
+            delta_score: 1000,
+            detected_at: now,
+            notified_at: null,
+          },
+        ],
+        now,
+      );
+      return { ok: true };
+    } catch (err) {
+      const msg = String((err as Error)?.message || err).slice(0, 300);
+      return reply.code(502).send({ error: `测试发送失败：${msg}` });
+    }
+  });
+
   app.post('/api/src-rank/channels/:id/test', { preHandler: requireAdmin }, async (req, reply) => {
     const id = z.coerce.number().int().positive().parse((req.params as any).id);
     const cur = (await db.prepare('SELECT * FROM src_rank_channels WHERE id=?').get(id)) as any;
