@@ -326,6 +326,8 @@ export default function SrcRankWatch() {
   const [checkingKey, setCheckingKey] = useState('');
   const [savingKey, setSavingKey] = useState('');
   const [testingId, setTestingId] = useState<number | null>(null);
+  const [editingVendorKey, setEditingVendorKey] = useState<string | null>(null);
+  const [vendorSearch, setVendorSearch] = useState('');
 
   // Bulk source actions state
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
@@ -395,7 +397,7 @@ export default function SrcRankWatch() {
     };
 
     const schedule = () => {
-      if (disposed || autoRefreshSec <= 0) return;
+      if (disposed || autoRefreshSec <= 0 || tab === 'config') return;
       clearTimeout(timer);
       timer = setTimeout(() => {
         if (document.visibilityState === 'visible') void load(false);
@@ -404,7 +406,7 @@ export default function SrcRankWatch() {
     };
 
     const onVisible = () => {
-      if (document.visibilityState === 'visible' && autoRefreshSec > 0 && !disposed) {
+      if (document.visibilityState === 'visible' && autoRefreshSec > 0 && tab !== 'config' && !disposed) {
         clearTimeout(timer);
         void load(false);
       }
@@ -417,7 +419,7 @@ export default function SrcRankWatch() {
       active?.abort();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [sourceFilter, periodFilter, query, minDelta, page, version, autoRefreshSec]);
+  }, [sourceFilter, periodFilter, query, minDelta, page, version, autoRefreshSec, tab]);
 
   // Load snapshots when on snapshots tab (also auto-refreshes silently)
   useEffect(() => {
@@ -1844,24 +1846,69 @@ export default function SrcRankWatch() {
                           <option value={1000}>≥ +1000</option>
                         </Select>
                       </label>
-                      <label className="flex items-center gap-1.5">
-                        关联厂商
-                        <Select
-                          value={src.vendor_id ?? ''}
-                          onChange={(e) =>
-                            void updateSource(src, {
-                              vendor_id: e.target.value ? Number(e.target.value) : null,
-                            })
-                          }
-                        >
-                          <option value="">不关联</option>
-                          {vendors.map((v) => (
-                            <option key={v.id} value={v.id}>
-                              {v.name}
-                            </option>
-                          ))}
-                        </Select>
-                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <span>关联厂商：</span>
+                        {editingVendorKey === src.source_key ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Field
+                              aria-label="搜索厂商"
+                              className="w-32"
+                              value={vendorSearch}
+                              onChange={(e) => setVendorSearch(e.target.value)}
+                              placeholder="搜厂商名"
+                            />
+                            <Select
+                              value={src.vendor_id ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value ? Number(e.target.value) : null;
+                                setEditingVendorKey(null);
+                                setVendorSearch('');
+                                void updateSource(src, { vendor_id: val });
+                              }}
+                            >
+                              <option value="">不关联</option>
+                              {vendors
+                                .filter(
+                                  (v) =>
+                                    !vendorSearch.trim() ||
+                                    v.name.toLowerCase().includes(vendorSearch.trim().toLowerCase()),
+                                )
+                                .slice(0, 60)
+                                .map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.name}
+                                  </option>
+                                ))}
+                            </Select>
+                            <button
+                              type="button"
+                              className="text-slate-400 hover:text-slate-700"
+                              onClick={() => {
+                                setEditingVendorKey(null);
+                                setVendorSearch('');
+                              }}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span className="font-medium text-slate-700">
+                              {src.vendor_name || '未关联'}
+                            </span>
+                            <button
+                              type="button"
+                              className="text-accent hover:underline"
+                              onClick={() => {
+                                setEditingVendorKey(src.source_key);
+                                setVendorSearch('');
+                              }}
+                            >
+                              修改
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                     {src.last_error && (
                       <div className="mt-2 text-xs text-rose-600">
