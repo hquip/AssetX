@@ -1099,7 +1099,7 @@ export default function SrcRankWatch() {
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-sm font-semibold text-slate-800">
-                  1. SRC 榜单监控源（内置 10 家 + 支持自定义扩展）
+                  1. SRC 榜单监控源（内置 {sources.filter((s) => !s.is_custom).length} 家活跃 SRC + 支持自定义扩展）
                 </div>
                 <Btn
                   variant="primary"

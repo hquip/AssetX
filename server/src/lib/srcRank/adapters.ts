@@ -399,40 +399,96 @@ const bilibiliAdapter: SrcRankAdapter = {
   },
 };
 
-/** 9. 同程 LYSRC（实时贡献榜） */
-const lyAdapter: SrcRankAdapter = {
+/** Shared helper for ThinkPHP SRC hall tables (/index.php?m=&c=hall&a=index) */
+function makeThinkPhpHallAdapter(opts: {
+  sourceKey: string;
+  name: string;
+  vendorKeywords: string[];
+  baseUrl: string;
+}): SrcRankAdapter {
+  const url = `${opts.baseUrl.replace(/\/+$/, '')}/index.php?m=&c=hall&a=index`;
+  return {
+    sourceKey: opts.sourceKey,
+    name: opts.name,
+    vendorKeywords: opts.vendorKeywords,
+    boardMode: 'total',
+    siteUrl: url,
+    async fetchPeriod(_period, signal) {
+      const html = await fetchText(url, {}, signal);
+      const items: RankEntry[] = [];
+      const trRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = trRe.exec(html)) !== null && items.length < 100) {
+        const rowHtml = m[1];
+        const tds = [...rowHtml.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => decodeHtml(x[1]));
+        if (tds.length < 4) continue;
+        const rank = parseScore(tds[0]);
+        const nick = tds[1];
+        const team = tds[2];
+        const score = parseScore(tds[3]);
+        const pidMatch = /[?&]pid=([a-zA-Z0-9_-]+)/i.exec(rowHtml);
+        if (rank > 0 && nick) {
+          items.push({
+            userKey: pidMatch?.[1]
+              ? `${opts.sourceKey}:${pidMatch[1]}`
+              : `${opts.sourceKey}:${normalizeNameKey(nick)}`,
+            displayName: nick,
+            rank,
+            score,
+            teamName: team && team !== '-' && team !== '暂无' ? team : undefined,
+          });
+        }
+      }
+      return dedupeEntries(items);
+    },
+  };
+}
+
+/** 9~15. ThinkPHP 贡献榜家族（同程、酷狗、Soul、优刻得、吉利、华住、有赞） */
+const lyAdapter = makeThinkPhpHallAdapter({
   sourceKey: 'ly',
   name: '同程',
   vendorKeywords: ['同程', 'ly', 'lysrc'],
-  boardMode: 'total',
-  siteUrl: 'https://sec.ly.com/index.php?m=&c=hall&a=index',
-  async fetchPeriod(_period, signal) {
-    const html = await fetchText('https://sec.ly.com/index.php?m=&c=hall&a=index', {}, signal);
-    const items: RankEntry[] = [];
-    const trRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = trRe.exec(html)) !== null && items.length < 100) {
-      const tds = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => decodeHtml(x[1]));
-      if (tds.length < 4) continue;
-      const rank = parseScore(tds[0]);
-      const nick = tds[1];
-      const team = tds[2];
-      const score = parseScore(tds[3]);
-      if (rank > 0 && nick) {
-        items.push({
-          userKey: `ly:${normalizeNameKey(nick)}`,
-          displayName: nick,
-          rank,
-          score,
-          teamName: team && team !== '-' ? team : undefined,
-        });
-      }
-    }
-    return dedupeEntries(items);
-  },
-};
+  baseUrl: 'https://sec.ly.com',
+});
+const kugouAdapter = makeThinkPhpHallAdapter({
+  sourceKey: 'kugou',
+  name: '酷狗',
+  vendorKeywords: ['酷狗', 'kugou'],
+  baseUrl: 'https://security.kugou.com',
+});
+const soulAdapter = makeThinkPhpHallAdapter({
+  sourceKey: 'soul',
+  name: 'Soul',
+  vendorKeywords: ['soul'],
+  baseUrl: 'https://security.soulapp.cn',
+});
+const ucloudAdapter = makeThinkPhpHallAdapter({
+  sourceKey: 'ucloud',
+  name: '优刻得',
+  vendorKeywords: ['ucloud', '优刻得'],
+  baseUrl: 'https://src.ucloud.cn',
+});
+const geelyAdapter = makeThinkPhpHallAdapter({
+  sourceKey: 'geely',
+  name: '吉利',
+  vendorKeywords: ['吉利', 'geely'],
+  baseUrl: 'https://security.geely.com',
+});
+const huazhuAdapter = makeThinkPhpHallAdapter({
+  sourceKey: 'huazhu',
+  name: '华住',
+  vendorKeywords: ['华住', 'huazhu'],
+  baseUrl: 'https://sec.huazhu.com',
+});
+const youzanAdapter = makeThinkPhpHallAdapter({
+  sourceKey: 'youzan',
+  name: '有赞',
+  vendorKeywords: ['有赞', 'youzan'],
+  baseUrl: 'https://src.youzan.com',
+});
 
-/** 10. 新浪 SinaSRC（实时英雄榜） */
+/** 16. 新浪 SinaSRC（实时英雄榜） */
 const sinaAdapter: SrcRankAdapter = {
   sourceKey: 'sina',
   name: '新浪',
@@ -465,6 +521,111 @@ const sinaAdapter: SrcRankAdapter = {
   },
 };
 
+/** 17. 东方财富 EMSRC */
+const eastmoneyAdapter: SrcRankAdapter = {
+  sourceKey: 'eastmoney',
+  name: '东方财富',
+  vendorKeywords: ['东方财富', 'eastmoney'],
+  boardMode: 'total',
+  siteUrl: 'https://security.eastmoney.com/rank',
+  async fetchPeriod(_period, signal) {
+    const html = await fetchText('https://security.eastmoney.com/rank', {}, signal);
+    const items: RankEntry[] = [];
+    const trRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = trRe.exec(html)) !== null && items.length < 100) {
+      const tds = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => decodeHtml(x[1]));
+      if (tds.length < 4) continue;
+      const rank = parseScore(tds[0]);
+      const nick = tds[1];
+      const team = tds[2];
+      const score = parseScore(tds[3]);
+      if (rank > 0 && nick) {
+        items.push({
+          userKey: `em:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank,
+          score,
+          teamName: team && team !== '-' ? team : undefined,
+        });
+      }
+    }
+    return dedupeEntries(items);
+  },
+};
+
+/** 18. 途牛 TNSRC */
+const tuniuAdapter: SrcRankAdapter = {
+  sourceKey: 'tuniu',
+  name: '途牛',
+  vendorKeywords: ['途牛', 'tuniu'],
+  boardMode: 'total',
+  siteUrl: 'https://sec.tuniu.com/',
+  async fetchPeriod(_period, signal) {
+    const html = await fetchText('https://sec.tuniu.com/', {}, signal);
+    const items: RankEntry[] = [];
+    const trRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let m: RegExpExecArray | null;
+    let seq = 0;
+    while ((m = trRe.exec(html)) !== null && items.length < 100) {
+      const tds = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => decodeHtml(x[1]));
+      if (tds.length < 4) continue;
+      const nick = tds[1];
+      const team = tds[2];
+      const score = parseScore(tds[3]);
+      if (!nick || score <= 0) continue;
+      seq += 1;
+      const rank = parseScore(tds[0]) || seq;
+      items.push({
+        userKey: `tuniu:${normalizeNameKey(nick)}`,
+        displayName: nick,
+        rank,
+        score,
+        teamName: team && team !== '-' ? team : undefined,
+      });
+    }
+    return dedupeEntries(items);
+  },
+};
+
+/** 19. 唯品会 VSRC（首页实时前三榜） */
+const vipAdapter: SrcRankAdapter = {
+  sourceKey: 'vip',
+  name: '唯品会',
+  vendorKeywords: ['唯品会', 'vip', 'vsrc'],
+  boardMode: 'total',
+  siteUrl: 'https://sec.vip.com/',
+  async fetchPeriod(_period, signal) {
+    const html = await fetchText('https://sec.vip.com/', {}, signal);
+    const items: RankEntry[] = [];
+    const slots: Array<[string, number]> = [
+      ['hero-first', 1],
+      ['hero-second', 2],
+      ['hero-third', 3],
+    ];
+    for (const [cls, rank] of slots) {
+      const re = new RegExp(
+        `class="[^"]*${cls}[^"]*"[^>]*href="/userinfo/([^";/?]+)[\\s\\S]*?<p[^>]*hero_name[^>]*>([\\s\\S]*?)</p>[\\s\\S]*?贡献值:<span>([^<]+)</span>`,
+        'i',
+      );
+      const m = re.exec(html);
+      if (!m) continue;
+      const uid = m[1].trim();
+      const nick = decodeHtml(m[2]);
+      const score = parseScore(m[3]);
+      if (nick) {
+        items.push({
+          userKey: uid ? `vip:${uid}` : `vip:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank,
+          score,
+        });
+      }
+    }
+    return dedupeEntries(items);
+  },
+};
+
 export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   xiaomiAdapter,
   bytedanceAdapter,
@@ -475,7 +636,16 @@ export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   alibabaAdapter,
   bilibiliAdapter,
   lyAdapter,
+  kugouAdapter,
+  soulAdapter,
+  ucloudAdapter,
+  geelyAdapter,
+  huazhuAdapter,
+  youzanAdapter,
   sinaAdapter,
+  eastmoneyAdapter,
+  tuniuAdapter,
+  vipAdapter,
 ];
 
 export const SRC_RANK_ADAPTER_MAP = new Map<string, SrcRankAdapter>(
