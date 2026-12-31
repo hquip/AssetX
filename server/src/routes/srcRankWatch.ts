@@ -328,6 +328,53 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     return { source: sources.find((s) => s.source_key === body.source_key) };
   });
 
+  /** Bulk update multiple or all SRC monitoring sources */
+  app.put('/api/src-rank/sources/bulk', { preHandler: requireAdmin }, async (req) => {
+    const body = z
+      .object({
+        source_keys: z.array(z.string().min(1).max(40)).max(200).optional(),
+        enabled: z.boolean().optional(),
+        interval_seconds: z.coerce.number().int().min(60).max(86400).optional(),
+        lookback_months: z.coerce.number().int().min(0).max(3).optional(),
+        min_delta_notify: z.coerce.number().int().min(1).max(1_000_000).optional(),
+        max_rank_notify: z.coerce.number().int().min(0).max(500).optional(),
+      })
+      .parse(req.body || {});
+
+    const keys = body.source_keys && body.source_keys.length > 0 ? [...new Set(body.source_keys)] : null;
+    const rows = (keys
+      ? await db
+          .prepare(
+            `SELECT * FROM src_rank_sources WHERE source_key IN (${keys.map(() => '?').join(',')})`,
+          )
+          .all(...keys)
+      : await db.prepare('SELECT * FROM src_rank_sources').all()) as any[];
+
+    let updated = 0;
+    await db.transaction(async () => {
+      for (const cur of rows) {
+        const enabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : cur.enabled;
+        const interval = body.interval_seconds ?? Number(cur.interval_seconds);
+        const lookback =
+          cur.board_mode === 'monthly'
+            ? (body.lookback_months ?? Number(cur.lookback_months))
+            : 0;
+        const minDelta = body.min_delta_notify ?? Number(cur.min_delta_notify);
+        const maxRank = body.max_rank_notify ?? Number(cur.max_rank_notify || 0);
+        await db
+          .prepare(
+            `UPDATE src_rank_sources
+             SET enabled=?,interval_seconds=?,lookback_months=?,min_delta_notify=?,max_rank_notify=?,next_check_at=0
+             WHERE source_key=?`,
+          )
+          .run(enabled, interval, lookback, minDelta, maxRank, cur.source_key);
+        updated += 1;
+      }
+    });
+    const sources = await listSrcRankSources(true);
+    return { ok: true, updated, sources };
+  });
+
   app.put('/api/src-rank/sources/:sourceKey', { preHandler: requireAdmin }, async (req, reply) => {
     const sourceKey = String((req.params as any).sourceKey || '').trim();
     const cur = (await db

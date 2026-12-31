@@ -318,6 +318,14 @@ export default function SrcRankWatch() {
   const [savingKey, setSavingKey] = useState('');
   const [testingId, setTestingId] = useState<number | null>(null);
 
+  // Bulk source actions state
+  const [selectedSources, setSelectedSources] = useState<string[]>([]);
+  const [bulkInterval, setBulkInterval] = useState('');
+  const [bulkLookback, setBulkLookback] = useState('');
+  const [bulkMaxRank, setBulkMaxRank] = useState('');
+  const [bulkMinDelta, setBulkMinDelta] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+
   // Custom SRC form state
   const [customOpen, setCustomOpen] = useState(false);
   const [customForm, setCustomForm] = useState<CustomFormState>(EMPTY_CUSTOM_FORM);
@@ -468,6 +476,48 @@ export default function SrcRankWatch() {
       setError(errorMessage(e));
     } finally {
       setSavingKey('');
+    }
+  }
+
+  async function applyBulkSources(explicitPatch?: { enabled?: boolean }) {
+    const payload: Record<string, unknown> = {};
+    if (selectedSources.length > 0) payload.source_keys = selectedSources;
+    if (explicitPatch?.enabled !== undefined) payload.enabled = explicitPatch.enabled;
+    if (bulkInterval !== '') payload.interval_seconds = Number(bulkInterval);
+    if (bulkLookback !== '') payload.lookback_months = Number(bulkLookback);
+    if (bulkMaxRank !== '') payload.max_rank_notify = Number(bulkMaxRank);
+    if (bulkMinDelta !== '') payload.min_delta_notify = Number(bulkMinDelta);
+
+    const hasChange =
+      payload.enabled !== undefined ||
+      payload.interval_seconds !== undefined ||
+      payload.lookback_months !== undefined ||
+      payload.max_rank_notify !== undefined ||
+      payload.min_delta_notify !== undefined;
+    if (!hasChange) {
+      setError('请先选择至少一项要批量修改的配置（或点击全部启用/停用）。');
+      return;
+    }
+    setBulkBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api<{ ok: boolean; updated: number }>('/api/src-rank/sources/bulk', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      setBulkInterval('');
+      setBulkLookback('');
+      setBulkMaxRank('');
+      setBulkMinDelta('');
+      setNotice(
+        `批量更新成功：已应用到 ${res.updated} 个 SRC 监控源${selectedSources.length ? '（已勾选）' : '（全部）'}。`,
+      );
+      setVersion((v) => v + 1);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -1110,6 +1160,120 @@ export default function SrcRankWatch() {
                 </Btn>
               </div>
 
+              {/* Bulk toolbar */}
+              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-slate-600">
+                    <span className="font-semibold text-slate-800">
+                      批量设置{selectedSources.length ? `（已选 ${selectedSources.length} 家）` : `（未勾选时作用于全部 ${sources.length} 家）`}
+                    </span>
+                    <button
+                      type="button"
+                      className="text-accent hover:underline"
+                      onClick={() => setSelectedSources(sources.map((s) => s.source_key))}
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      className="text-accent hover:underline"
+                      onClick={() =>
+                        setSelectedSources(
+                          sources.filter((s) => s.board_mode === 'monthly').map((s) => s.source_key),
+                        )
+                      }
+                    >
+                      仅选月榜
+                    </button>
+                    <button
+                      type="button"
+                      className="text-accent hover:underline"
+                      onClick={() =>
+                        setSelectedSources(
+                          sources.filter((s) => s.board_mode === 'total').map((s) => s.source_key),
+                        )
+                      }
+                    >
+                      仅选总榜
+                    </button>
+                    {selectedSources.length > 0 && (
+                      <button
+                        type="button"
+                        className="text-slate-500 hover:underline"
+                        onClick={() => setSelectedSources([])}
+                      >
+                        清空选择
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Btn disabled={bulkBusy} onClick={() => void applyBulkSources({ enabled: true })}>
+                      批量启用
+                    </Btn>
+                    <Btn disabled={bulkBusy} onClick={() => void applyBulkSources({ enabled: false })}>
+                      批量停用
+                    </Btn>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 text-slate-600">
+                  <Select
+                    aria-label="批量巡检间隔"
+                    value={bulkInterval}
+                    onChange={(e) => setBulkInterval(e.target.value)}
+                  >
+                    <option value="">巡检间隔（不修改）</option>
+                    <option value="60">设为 1 分钟</option>
+                    <option value="120">设为 2 分钟</option>
+                    <option value="300">设为 5 分钟</option>
+                    <option value="600">设为 10 分钟</option>
+                    <option value="1800">设为 30 分钟</option>
+                  </Select>
+                  <Select
+                    aria-label="批量监测范围"
+                    value={bulkMaxRank}
+                    onChange={(e) => setBulkMaxRank(e.target.value)}
+                  >
+                    <option value="">监测范围（不修改）</option>
+                    <option value="0">设为 全部名次</option>
+                    <option value="5">设为 仅前 5 名</option>
+                    <option value="10">设为 仅前 10 名</option>
+                    <option value="20">设为 仅前 20 名</option>
+                    <option value="30">设为 仅前 30 名</option>
+                    <option value="50">设为 仅前 50 名</option>
+                    <option value="100">设为 仅前 100 名</option>
+                  </Select>
+                  <Select
+                    aria-label="批量最小推送增量"
+                    value={bulkMinDelta}
+                    onChange={(e) => setBulkMinDelta(e.target.value)}
+                  >
+                    <option value="">最小推送增量（不修改）</option>
+                    <option value="1">设为 ≥ +1</option>
+                    <option value="50">设为 ≥ +50</option>
+                    <option value="100">设为 ≥ +100</option>
+                    <option value="500">设为 ≥ +500</option>
+                    <option value="1000">设为 ≥ +1000</option>
+                  </Select>
+                  <Select
+                    aria-label="批量回溯月数"
+                    value={bulkLookback}
+                    onChange={(e) => setBulkLookback(e.target.value)}
+                  >
+                    <option value="">回溯月数（不修改）</option>
+                    <option value="0">仅当月</option>
+                    <option value="1">当月 + 上月（推荐）</option>
+                    <option value="2">近 3 个月</option>
+                  </Select>
+                  <Btn variant="primary" disabled={bulkBusy} onClick={() => void applyBulkSources()}>
+                    {bulkBusy
+                      ? '应用中…'
+                      : selectedSources.length
+                        ? `应用到已选 (${selectedSources.length})`
+                        : `一键应用到全部 (${sources.length})`}
+                  </Btn>
+                </div>
+              </div>
+
               {customOpen && (
                 <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/30 p-4">
                   <div className="text-xs font-semibold text-slate-800">
@@ -1478,15 +1642,32 @@ export default function SrcRankWatch() {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex flex-wrap items-center gap-2.5">
-                        <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
-                          <input
-                            type="checkbox"
-                            checked={src.enabled}
-                            disabled={savingKey === src.source_key}
-                            onChange={(e) => void updateSource(src, { enabled: e.target.checked })}
-                          />
-                          {src.name}
-                        </label>
+                        <input
+                          type="checkbox"
+                          title="勾选用于批量操作"
+                          aria-label={`选择 ${src.name} 用于批量操作`}
+                          checked={selectedSources.includes(src.source_key)}
+                          onChange={(e) =>
+                            setSelectedSources((prev) =>
+                              e.target.checked
+                                ? [...prev, src.source_key]
+                                : prev.filter((k) => k !== src.source_key),
+                            )
+                          }
+                        />
+                        <span className="text-sm font-medium text-slate-800">{src.name}</span>
+                        <button
+                          type="button"
+                          disabled={savingKey === src.source_key}
+                          onClick={() => void updateSource(src, { enabled: !src.enabled })}
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                            src.enabled
+                              ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                              : 'bg-slate-100 text-slate-400 hover:bg-slate-200'
+                          }`}
+                        >
+                          {src.enabled ? '监控中' : '已停用'}
+                        </button>
                         {src.is_custom && (
                           <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-accent">
                             自定义
