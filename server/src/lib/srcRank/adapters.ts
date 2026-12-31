@@ -519,6 +519,43 @@ const bilibiliAdapter: SrcRankAdapter = {
   },
 };
 
+/** 8b. 美团 MSRC（月榜，免登录全月一次返回） */
+const meituanAdapter: SrcRankAdapter = {
+  sourceKey: 'meituan',
+  name: '美团',
+  vendorKeywords: ['美团', 'meituan', 'msrc'],
+  boardMode: 'monthly',
+  defaultIntervalSeconds: 120,
+  siteUrl: 'https://security.meituan.com/#/honorRoll',
+  async fetchPeriod(period, signal) {
+    const { year, month } = parsePeriod(period);
+    const ym = `${year}-${String(month).padStart(2, '0')}`;
+    const url = `https://security.meituan.com/api/honor-list?listType=0&type=month&date=${ym}`;
+    const res = await fetchJson<any>(
+      url,
+      { Referer: 'https://security.meituan.com/' },
+      signal,
+    );
+    if (res?.code !== 200) throw new Error(`meituan_code_${res?.code}`);
+    const rows = Array.isArray(res?.data?.items) ? res.data.items : [];
+    const items: RankEntry[] = rows
+      .map((r: any, idx: number) => {
+        const nick = String(r.name || '').trim();
+        if (!nick) return null;
+        const team = String(r.team || '').trim();
+        return {
+          userKey: `mt:${normalizeNameKey(nick)}`,
+          displayName: nick,
+          rank: Number(r.rank) || idx + 1,
+          score: parseScore(r.score),
+          teamName: team && team !== '无' && team !== '-' ? team : undefined,
+        } as RankEntry;
+      })
+      .filter(Boolean) as RankEntry[];
+    return dedupeEntries(items);
+  },
+};
+
 /** Shared helper for ThinkPHP SRC hall tables (/index.php?m=&c=hall&a=index) */
 function makeThinkPhpHallAdapter(opts: {
   sourceKey: string;
@@ -927,6 +964,7 @@ export const SRC_RANK_ADAPTERS: SrcRankAdapter[] = [
   xiaomiAdapter,
   bytedanceAdapter,
   tencentAdapter,
+  meituanAdapter,
   jdAdapter,
   baiduAdapter,
   ctripAdapter,
