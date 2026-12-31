@@ -34,9 +34,17 @@ function fetchLegacyTls(
   });
 }
 
-async function fetchText(
+function formatFetchError(err: unknown): string {
+  const e = err as any;
+  const code = e?.cause?.code || e?.code;
+  const msg = e instanceof Error ? e.message : String(err);
+  if (e?.name === 'AbortError') return 'request_timeout';
+  return code ? `${msg} (${code})` : msg;
+}
+
+async function fetchTextOnce(
   url: string,
-  headers: Record<string, string> = {},
+  reqHeaders: Record<string, string>,
   signal?: AbortSignal,
   timeoutMs = 15_000,
 ): Promise<string> {
@@ -44,11 +52,6 @@ async function fetchText(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
-  const reqHeaders = {
-    'User-Agent': UA,
-    Accept: 'application/json, text/plain, */*',
-    ...headers,
-  };
   try {
     const res = await fetch(url, {
       headers: reqHeaders,
@@ -66,6 +69,30 @@ async function fetchText(
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
+}
+
+async function fetchText(
+  url: string,
+  headers: Record<string, string> = {},
+  signal?: AbortSignal,
+  timeoutMs = 15_000,
+): Promise<string> {
+  const reqHeaders = {
+    'User-Agent': UA,
+    Accept: 'application/json, text/plain, */*',
+    ...headers,
+  };
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await fetchTextOnce(url, reqHeaders, signal, timeoutMs);
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted || attempt >= 1) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  throw new Error(formatFetchError(lastErr));
 }
 
 async function fetchJson<T = any>(
@@ -316,6 +343,7 @@ const ctripAdapter: SrcRankAdapter = {
   name: '携程',
   vendorKeywords: ['携程', 'ctrip', 'csrc'],
   boardMode: 'monthly',
+  defaultIntervalSeconds: 300,
   siteUrl: 'https://sec.ctrip.com/ranking',
   async fetchPeriod(period, signal) {
     const { year, month } = parsePeriod(period);
@@ -411,6 +439,7 @@ const bilibiliAdapter: SrcRankAdapter = {
   name: 'B站',
   vendorKeywords: ['哔哩', 'bilibili', 'b站', 'bilisrc'],
   boardMode: 'total',
+  defaultIntervalSeconds: 300,
   siteUrl: 'https://security.bilibili.com/thanks/',
   async fetchPeriod(_period, signal) {
     const html = await fetchText('https://security.bilibili.com/thanks/', {}, signal);
@@ -443,6 +472,7 @@ function makeThinkPhpHallAdapter(opts: {
   name: string;
   vendorKeywords: string[];
   baseUrl: string;
+  defaultIntervalSeconds?: number;
 }): SrcRankAdapter {
   const url = `${opts.baseUrl.replace(/\/+$/, '')}/index.php?m=&c=hall&a=index`;
   return {
@@ -450,6 +480,7 @@ function makeThinkPhpHallAdapter(opts: {
     name: opts.name,
     vendorKeywords: opts.vendorKeywords,
     boardMode: 'total',
+    defaultIntervalSeconds: opts.defaultIntervalSeconds ?? 1800,
     siteUrl: url,
     async fetchPeriod(_period, signal) {
       const html = await fetchText(url, {}, signal);
@@ -488,42 +519,49 @@ const lyAdapter = makeThinkPhpHallAdapter({
   name: '同程',
   vendorKeywords: ['同程', 'ly', 'lysrc'],
   baseUrl: 'https://sec.ly.com',
+  defaultIntervalSeconds: 300,
 });
 const kugouAdapter = makeThinkPhpHallAdapter({
   sourceKey: 'kugou',
   name: '酷狗',
   vendorKeywords: ['酷狗', 'kugou'],
   baseUrl: 'https://security.kugou.com',
+  defaultIntervalSeconds: 1800,
 });
 const soulAdapter = makeThinkPhpHallAdapter({
   sourceKey: 'soul',
   name: 'Soul',
   vendorKeywords: ['soul'],
   baseUrl: 'https://security.soulapp.cn',
+  defaultIntervalSeconds: 1800,
 });
 const ucloudAdapter = makeThinkPhpHallAdapter({
   sourceKey: 'ucloud',
   name: '优刻得',
   vendorKeywords: ['ucloud', '优刻得'],
   baseUrl: 'https://src.ucloud.cn',
+  defaultIntervalSeconds: 1800,
 });
 const geelyAdapter = makeThinkPhpHallAdapter({
   sourceKey: 'geely',
   name: '吉利',
   vendorKeywords: ['吉利', 'geely'],
   baseUrl: 'https://security.geely.com',
+  defaultIntervalSeconds: 1800,
 });
 const huazhuAdapter = makeThinkPhpHallAdapter({
   sourceKey: 'huazhu',
   name: '华住',
   vendorKeywords: ['华住', 'huazhu'],
   baseUrl: 'https://sec.huazhu.com',
+  defaultIntervalSeconds: 300,
 });
 const youzanAdapter = makeThinkPhpHallAdapter({
   sourceKey: 'youzan',
   name: '有赞',
   vendorKeywords: ['有赞', 'youzan'],
   baseUrl: 'https://src.youzan.com',
+  defaultIntervalSeconds: 300,
 });
 
 /** 16. 新浪 SinaSRC（实时英雄榜） */
@@ -532,6 +570,7 @@ const sinaAdapter: SrcRankAdapter = {
   name: '新浪',
   vendorKeywords: ['新浪', 'sina', '微博'],
   boardMode: 'total',
+  defaultIntervalSeconds: 1800,
   siteUrl: 'https://sec.sina.com.cn/Hero/index',
   async fetchPeriod(_period, signal) {
     const html = await fetchText('https://sec.sina.com.cn/Hero/index', {}, signal);
@@ -565,6 +604,7 @@ const eastmoneyAdapter: SrcRankAdapter = {
   name: '东方财富',
   vendorKeywords: ['东方财富', 'eastmoney'],
   boardMode: 'total',
+  defaultIntervalSeconds: 1800,
   siteUrl: 'https://security.eastmoney.com/rank',
   async fetchPeriod(_period, signal) {
     const html = await fetchText('https://security.eastmoney.com/rank', {}, signal);
@@ -598,6 +638,7 @@ const tuniuAdapter: SrcRankAdapter = {
   name: '途牛',
   vendorKeywords: ['途牛', 'tuniu'],
   boardMode: 'total',
+  defaultIntervalSeconds: 1800,
   siteUrl: 'https://sec.tuniu.com/',
   async fetchPeriod(_period, signal) {
     const html = await fetchText('https://sec.tuniu.com/', {}, signal);
@@ -632,6 +673,7 @@ const vipAdapter: SrcRankAdapter = {
   name: '唯品会',
   vendorKeywords: ['唯品会', 'vip', 'vsrc'],
   boardMode: 'total',
+  defaultIntervalSeconds: 1800,
   siteUrl: 'https://sec.vip.com/',
   async fetchPeriod(_period, signal) {
     const html = await fetchText('https://sec.vip.com/', {}, signal);

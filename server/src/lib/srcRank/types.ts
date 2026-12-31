@@ -35,6 +35,7 @@ export interface SrcRankAdapter {
   vendorKeywords: string[];
   boardMode: BoardMode;
   siteUrl: string;
+  defaultIntervalSeconds?: number;
   fetchPeriod(period: string, signal?: AbortSignal): Promise<RankEntry[]>;
 }
 

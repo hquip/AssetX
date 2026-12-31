@@ -127,7 +127,7 @@ export async function initSrcRankWatch(): Promise<void> {
     await db
       .prepare(
         `INSERT INTO src_rank_sources(source_key,name,vendor_id,board_mode,site_url,is_custom,config_json,enabled,interval_seconds,lookback_months,min_delta_notify)
-         VALUES(?,?,?,?,?,0,'{}',1,120,?,1)
+         VALUES(?,?,?,?,?,0,'{}',1,?,?,1)
          ON CONFLICT(source_key) DO NOTHING`,
       )
       .run(
@@ -136,6 +136,7 @@ export async function initSrcRankWatch(): Promise<void> {
         matched ? matched.id : null,
         adapter.boardMode,
         adapter.siteUrl,
+        adapter.defaultIntervalSeconds ?? 120,
         adapter.boardMode === 'monthly' ? 1 : 0,
       );
   }
