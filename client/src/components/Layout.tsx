@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
-import { Building2, ChevronRight, Database, Globe2, ListChecks, ListFilter, LogOut, Menu, MessageSquarePlus, MessagesSquare, Settings, LayoutDashboard, Radar, ShieldCheck, X } from 'lucide-react';
+import { Building2, ChevronRight, Database, Globe2, ListChecks, ListFilter, LogOut, Menu, MessageSquarePlus, MessagesSquare, Settings, LayoutDashboard, Radar, ShieldCheck, Trophy, X } from 'lucide-react';
 import { api, qs } from '../api';
 import { useAuth } from '../auth';
 import { cls } from '../lib';
@@ -14,6 +14,7 @@ const NAV = [
   { to: '/assets', label: '资产库', icon: Database },
   { to: '/mobile-assets', label: '移动资产', icon: Database },
   { to: '/website-watch', label: '网站监控', icon: Radar },
+  { to: '/src-rank', label: 'SRC 榜单', icon: Trophy },
   { to: '/tasks', label: '采集任务', icon: ListChecks },
   { to: '/vendors', label: 'SRC 厂商', icon: Building2 },
   { to: '/scopes', label: '根域名', icon: Globe2 },

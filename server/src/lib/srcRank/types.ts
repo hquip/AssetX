@@ -1,0 +1,84 @@
+export interface RankEntry {
+  userKey: string;
+  displayName: string;
+  rank: number;
+  score: number;
+  teamName?: string;
+}
+
+export type BoardMode = 'monthly' | 'total';
+
+export interface SrcRankAdapter {
+  sourceKey: string;
+  name: string;
+  vendorKeywords: string[];
+  boardMode: BoardMode;
+  siteUrl: string;
+  fetchPeriod(period: string, signal?: AbortSignal): Promise<RankEntry[]>;
+}
+
+export interface SrcRankSourceRow {
+  source_key: string;
+  name: string;
+  vendor_id: number | null;
+  vendor_name?: string | null;
+  board_mode: BoardMode;
+  site_url: string;
+  enabled: boolean;
+  interval_seconds: number;
+  lookback_months: number;
+  min_delta_notify: number;
+  last_checked_at: string | null;
+  last_ok_at: string | null;
+  next_check_at: number;
+  failure_streak: number;
+  last_error: string;
+  snapshot_count?: number;
+}
+
+export interface SrcRankEventRow {
+  id: number;
+  source_key: string;
+  source_name?: string;
+  vendor_id?: number | null;
+  board_period: string;
+  user_key: string;
+  display_name: string;
+  old_rank: number | null;
+  new_rank: number;
+  old_score: number;
+  new_score: number;
+  delta_score: number;
+  detected_at: string;
+  notified_at: string | null;
+}
+
+export type ChannelType = 'feishu' | 'wecom' | 'dingtalk' | 'telegram' | 'webhook';
+
+export interface ChannelFilter {
+  source_keys?: string[];
+  min_delta?: number;
+  watch_users?: string[];
+}
+
+export interface SrcRankChannelRow {
+  id: number;
+  name: string;
+  channel_type: ChannelType;
+  webhook_url: string;
+  secret: string;
+  enabled: boolean;
+  filter: ChannelFilter;
+  last_sent_at: string | null;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SrcRankSettings {
+  enabled: boolean;
+  default_interval_seconds: number;
+  worker_heartbeat: string | null;
+  last_error: string;
+  updated_at: string;
+}

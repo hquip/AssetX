@@ -10,7 +10,7 @@ assetx.example.com {
 
         @hashed path /assets/*
         header @hashed Cache-Control "public, max-age=31536000, immutable"
-        @entry path / /index.html /login /register /settings /assets /tasks /vendors /scopes /rules
+        @entry path / /index.html /login /register /settings /assets /tasks /vendors /scopes /rules /src-rank /website-watch
         header @entry Cache-Control "no-cache, must-revalidate"
 
         handle {

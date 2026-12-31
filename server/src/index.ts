@@ -18,6 +18,7 @@ import tokenRoutes from './routes/tokens';
 import libraryRoutes from './routes/library';
 import mobileAssetRoutes from './routes/mobileAssets';
 import websiteWatchRoutes from './routes/websiteWatch';
+import srcRankWatchRoutes from './routes/srcRankWatch';
 import userRoutes from './routes/users';
 import renewalRoutes from './routes/renewals';
 import { backfillLegacyIntelligenceOnce } from './lib/intelligence';
@@ -122,6 +123,7 @@ export async function buildApp(options: { logger?: boolean } = {}) {
   await app.register(libraryRoutes);
   await app.register(mobileAssetRoutes);
   await app.register(websiteWatchRoutes);
+  await app.register(srcRankWatchRoutes);
   await app.register(userRoutes);
   await app.register(renewalRoutes);
   await app.register(intelligenceRoutes);

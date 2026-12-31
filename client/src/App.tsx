@@ -9,6 +9,7 @@ import Dashboard from './pages/Dashboard';
 import Assets from './pages/Assets';
 import MobileAssets from './pages/MobileAssets';
 import WebsiteWatch from './pages/WebsiteWatch';
+import SrcRankWatch from './pages/SrcRankWatch';
 import Tasks from './pages/Tasks';
 import Vendors from './pages/Vendors';
 import Scopes from './pages/Scopes';
@@ -31,6 +32,7 @@ export default function App() {
               <Route path="/assets" element={<Assets />} />
               <Route path="/mobile-assets" element={<MobileAssets />} />
               <Route path="/website-watch" element={<WebsiteWatch />} />
+              <Route path="/src-rank" element={<SrcRankWatch />} />
               <Route path="/tasks" element={<Tasks />} />
               <Route path="/vendors" element={<Vendors />} />
               <Route path="/scopes" element={<Scopes />} />

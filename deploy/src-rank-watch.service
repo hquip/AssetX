@@ -1,0 +1,17 @@
+[Unit]
+Description=AssetX SRC leaderboard watch worker
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/docker rm -f assetx-src-rank-watch
+ExecStart=/usr/bin/docker run --rm --name assetx-src-rank-watch --network deploy_default --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --memory 256m --memory-swap 256m --cpus 0.5 --pids-limit 64 --env-file /etc/assetx/assetx.env --env-file /etc/assetx-postgres/assetx-postgres.env -e PGHOST=assetx-postgres -e PGUSER=assetx -e PGDATABASE=assetx assetx-api:latest node --import tsx /app/src/workers/srcRankWatch.ts
+ExecStop=/usr/bin/docker stop --timeout 20 assetx-src-rank-watch
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
