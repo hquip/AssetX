@@ -535,6 +535,207 @@ function ChannelCreateForm({
   );
 }
 
+function ChannelEditForm({
+  channel,
+  sources,
+  onSaved,
+  onCancel,
+}: {
+  channel: ChannelItem;
+  sources: SourceItem[];
+  onSaved: (msg: string) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState(channel.name);
+  const [channelType, setChannelType] = useState<ChannelItem['channel_type']>(channel.channel_type);
+  const [webhookUrl, setWebhookUrl] = useState(channel.webhook_url);
+  const [secret, setSecret] = useState('');
+  const [clearSecret, setClearSecret] = useState(false);
+  const [regionFilter, setRegionFilter] = useState<'all' | 'domestic' | 'foreign'>(
+    channel.filter?.region || 'all',
+  );
+  const [maxRank, setMaxRank] = useState(String(channel.filter?.max_rank || 0));
+  const [minDelta, setMinDelta] = useState(String(channel.filter?.min_delta || 0));
+  const [users, setUsers] = useState((channel.filter?.watch_users || []).join(', '));
+  const [selectedKeys, setSelectedKeys] = useState<string[]>(channel.filter?.source_keys || []);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+
+  async function submit() {
+    if (!name.trim() || !webhookUrl.trim()) {
+      setErr('请填写渠道名称和 Webhook URL。');
+      return;
+    }
+    setSaving(true);
+    setErr('');
+    try {
+      const watchUsers = users
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await api(`/api/src-rank/channels/${channel.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: name.trim(),
+          channel_type: channelType,
+          webhook_url: webhookUrl.trim(),
+          secret: clearSecret ? '' : secret.trim() || undefined,
+          clear_secret: clearSecret || undefined,
+          filter: {
+            region: regionFilter !== 'all' ? regionFilter : undefined,
+            source_keys: selectedKeys.length ? selectedKeys : undefined,
+            min_delta: Number(minDelta) > 0 ? Number(minDelta) : undefined,
+            max_rank: Number(maxRank) > 0 ? Number(maxRank) : undefined,
+            watch_users: watchUsers.length ? watchUsers : undefined,
+          },
+        }),
+      });
+      await onSaved(`推送渠道「${name.trim()}」已更新。`);
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="mt-3 space-y-3 border-t border-slate-100 pt-3">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>渠道名称</div>
+          <Field
+            name={`edit-ch-name-${channel.id}`}
+            autoComplete="off"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>通知类型</div>
+          <Select
+            value={channelType}
+            onChange={(e) => setChannelType(e.target.value as ChannelItem['channel_type'])}
+          >
+            <option value="dingtalk">钉钉群机器人</option>
+            <option value="feishu">飞书自定义机器人卡片</option>
+            <option value="wecom">企业微信群机器人</option>
+            <option value="telegram">Telegram Bot sendMessage URL</option>
+            <option value="webhook">自定义 JSON Webhook</option>
+          </Select>
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>推送区域</div>
+          <Select
+            value={regionFilter}
+            onChange={(e) => setRegionFilter(e.target.value as 'all' | 'domestic' | 'foreign')}
+          >
+            <option value="all">全部（国内 + 国外）</option>
+            <option value="domestic">仅国内 SRC</option>
+            <option value="foreign">仅国外 SRC</option>
+          </Select>
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>仅推送前 N 名</div>
+          <Select value={maxRank} onChange={(e) => setMaxRank(e.target.value)}>
+            <option value="0">全部名次</option>
+            <option value="5">仅前 5 名</option>
+            <option value="10">仅前 10 名</option>
+            <option value="20">仅前 20 名</option>
+            <option value="30">仅前 30 名</option>
+            <option value="50">仅前 50 名</option>
+          </Select>
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>最小推送积分增量</div>
+          <Field type="number" min={0} value={minDelta} onChange={(e) => setMinDelta(e.target.value)} />
+        </label>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>Webhook URL *</div>
+          <Field
+            name={`edit-ch-url-${channel.id}`}
+            autoComplete="off"
+            value={webhookUrl}
+            onChange={(e) => setWebhookUrl(e.target.value)}
+          />
+        </label>
+        <div className="space-y-1 text-xs text-slate-600">
+          <div className="flex items-center justify-between gap-2">
+            <span>
+              {channelType === 'telegram'
+                ? 'Telegram Chat ID（留空保留原值）'
+                : '签名密钥 Secret（留空保留原密钥）'}
+            </span>
+            {channel.has_secret && (
+              <label className="flex items-center gap-1 text-[11px] text-rose-600">
+                <input
+                  type="checkbox"
+                  checked={clearSecret}
+                  onChange={(e) => setClearSecret(e.target.checked)}
+                />
+                清空原密钥
+              </label>
+            )}
+          </div>
+          <Field
+            name={`edit-ch-secret-${channel.id}`}
+            autoComplete="off"
+            disabled={clearSecret}
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            placeholder={
+              clearSecret
+                ? '保存后将清空签名密钥'
+                : channel.has_secret
+                  ? '已配置（留空保持不变）'
+                  : '未配置（需要加签时填写）'
+            }
+          />
+        </div>
+      </div>
+      <label className="block space-y-1 text-xs text-slate-600">
+        <div>仅关注指定白帽子（逗号分隔；留空不限）</div>
+        <Field
+          name={`edit-ch-users-${channel.id}`}
+          autoComplete="off"
+          value={users}
+          onChange={(e) => setUsers(e.target.value)}
+          placeholder="例如：Secx, Zhou_Hao_PolyU"
+        />
+      </label>
+      <div className="space-y-1 text-xs text-slate-600">
+        <div>限定推送平台（全不选表示监控全部启用平台）</div>
+        <div className="flex flex-wrap gap-3 pt-1">
+          {sources.map((s) => (
+            <label key={s.source_key} className="flex items-center gap-1.5 text-xs">
+              <input
+                type="checkbox"
+                checked={selectedKeys.includes(s.source_key)}
+                onChange={(e) =>
+                  setSelectedKeys((prev) =>
+                    e.target.checked ? [...prev, s.source_key] : prev.filter((k) => k !== s.source_key),
+                  )
+                }
+              />
+              {s.name}
+            </label>
+          ))}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Btn variant="primary" disabled={saving} onClick={() => void submit()}>
+          {saving ? '保存中…' : '保存修改'}
+        </Btn>
+        <Btn variant="ghost" disabled={saving} onClick={onCancel}>
+          取消
+        </Btn>
+        {err && <span className="text-xs text-rose-600">{err}</span>}
+      </div>
+    </div>
+  );
+}
+
 export default function SrcRankWatch() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
@@ -577,6 +778,7 @@ export default function SrcRankWatch() {
   const [checkingKey, setCheckingKey] = useState('');
   const [savingKey, setSavingKey] = useState('');
   const [testingId, setTestingId] = useState<number | null>(null);
+  const [editingChannelId, setEditingChannelId] = useState<number | null>(null);
   const [sendingDigest, setSendingDigest] = useState(false);
   const [editingVendorKey, setEditingVendorKey] = useState<string | null>(null);
   const [vendorSearch, setVendorSearch] = useState('');
@@ -2305,66 +2507,101 @@ export default function SrcRankWatch() {
                   {channels.map((ch) => (
                     <div
                       key={ch.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-white px-4 py-3"
+                      className={`rounded-xl border px-4 py-3 ${
+                        ch.enabled
+                          ? 'border-slate-200/80 bg-white'
+                          : 'border-slate-200/60 bg-slate-50/70 opacity-80'
+                      }`}
                     >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
-                            <input
-                              type="checkbox"
-                              checked={ch.enabled}
-                              onChange={() => void toggleChannel(ch)}
-                            />
-                            {ch.name}
-                          </label>
-                          <span className="rounded bg-blue-50 px-2 py-0.5 text-[11px] text-accent">
-                            {CHANNEL_LABELS[ch.channel_type]}
-                          </span>
-                          {ch.has_secret && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-500">
-                              已配置签名/ChatID
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-slate-800">{ch.name}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                ch.enabled
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-slate-200/80 text-slate-500'
+                              }`}
+                            >
+                              {ch.enabled ? '启用中' : '已禁用'}
                             </span>
+                            <span className="rounded bg-blue-50 px-2 py-0.5 text-[11px] text-accent">
+                              {CHANNEL_LABELS[ch.channel_type]}
+                            </span>
+                            {ch.has_secret && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-500">
+                                已配置签名/ChatID
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-xs text-slate-400">{ch.webhook_url}</div>
+                          <div className="flex flex-wrap gap-3 text-[11px] text-slate-500">
+                            {ch.filter?.region && ch.filter.region !== 'all' ? (
+                              <span>
+                                区域：{ch.filter.region === 'foreign' ? '仅国外 SRC' : '仅国内 SRC'}
+                              </span>
+                            ) : null}
+                            {ch.filter?.source_keys?.length ? (
+                              <span>限定平台：{ch.filter.source_keys.join(', ')}</span>
+                            ) : (
+                              <span>全部平台</span>
+                            )}
+                            {ch.filter?.min_delta ? (
+                              <span>最小增量：+{ch.filter.min_delta}</span>
+                            ) : null}
+                            {ch.filter?.max_rank ? (
+                              <span>监测范围：前 {ch.filter.max_rank} 名</span>
+                            ) : null}
+                            {ch.filter?.watch_users?.length ? (
+                              <span>关注白帽子：{ch.filter.watch_users.join(', ')}</span>
+                            ) : null}
+                            <span>最近推送：{fmtTime(ch.last_sent_at)}</span>
+                          </div>
+                          {ch.last_error && (
+                            <div className="text-xs text-rose-600">最近错误：{ch.last_error}</div>
                           )}
                         </div>
-                        <div className="truncate text-xs text-slate-400">{ch.webhook_url}</div>
-                        <div className="flex flex-wrap gap-3 text-[11px] text-slate-500">
-                          {ch.filter?.region && ch.filter.region !== 'all' ? (
-                            <span>
-                              区域：{ch.filter.region === 'foreign' ? '仅国外 SRC' : '仅国内 SRC'}
-                            </span>
-                          ) : null}
-                          {ch.filter?.source_keys?.length ? (
-                            <span>限定平台：{ch.filter.source_keys.join(', ')}</span>
-                          ) : (
-                            <span>全部平台</span>
-                          )}
-                          {ch.filter?.min_delta ? (
-                            <span>最小增量：+{ch.filter.min_delta}</span>
-                          ) : null}
-                          {ch.filter?.max_rank ? (
-                            <span>监测范围：前 {ch.filter.max_rank} 名</span>
-                          ) : null}
-                          {ch.filter?.watch_users?.length ? (
-                            <span>关注白帽子：{ch.filter.watch_users.join(', ')}</span>
-                          ) : null}
-                          <span>最近推送：{fmtTime(ch.last_sent_at)}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Btn
+                            variant="ghost"
+                            onClick={() => void toggleChannel(ch)}
+                          >
+                            {ch.enabled ? '禁用' : '启用'}
+                          </Btn>
+                          <Btn
+                            variant="ghost"
+                            onClick={() =>
+                              setEditingChannelId((cur) => (cur === ch.id ? null : ch.id))
+                            }
+                          >
+                            <Pencil size={13} />
+                            {editingChannelId === ch.id ? '收起' : '编辑'}
+                          </Btn>
+                          <Btn
+                            disabled={testingId === ch.id}
+                            onClick={() => void testChannel(ch)}
+                          >
+                            <Send size={13} />
+                            {testingId === ch.id ? '发送中…' : '测试推送'}
+                          </Btn>
+                          <Btn variant="ghost" onClick={() => void deleteChannel(ch)}>
+                            <Trash2 size={13} className="text-rose-500" />
+                          </Btn>
                         </div>
-                        {ch.last_error && (
-                          <div className="text-xs text-rose-600">最近错误：{ch.last_error}</div>
-                        )}
                       </div>
-                      <div className="flex items-center gap-2">
-                        <Btn
-                          disabled={testingId === ch.id}
-                          onClick={() => void testChannel(ch)}
-                        >
-                          <Send size={13} />
-                          {testingId === ch.id ? '发送中…' : '测试推送'}
-                        </Btn>
-                        <Btn variant="ghost" onClick={() => void deleteChannel(ch)}>
-                          <Trash2 size={13} className="text-rose-500" />
-                        </Btn>
-                      </div>
+                      {editingChannelId === ch.id && (
+                        <ChannelEditForm
+                          channel={ch}
+                          sources={sources}
+                          onCancel={() => setEditingChannelId(null)}
+                          onSaved={async (msg) => {
+                            setEditingChannelId(null);
+                            setNotice(msg);
+                            await loadAdminExtras();
+                          }}
+                        />
+                      )}
                     </div>
                   ))}
                 </div>
