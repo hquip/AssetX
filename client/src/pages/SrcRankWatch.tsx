@@ -286,6 +286,159 @@ function buildCustomConfig(f: CustomFormState): CustomSourceConfig {
   };
 }
 
+function ChannelCreateForm({
+  sources,
+  onCreated,
+  onError,
+}: {
+  sources: SourceItem[];
+  onCreated: () => Promise<void>;
+  onError: (msg: string) => void;
+}) {
+  const [name, setName] = useState('SRC 榜单通知');
+  const [channelType, setChannelType] = useState<ChannelItem['channel_type']>('feishu');
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [secret, setSecret] = useState('');
+  const [minDelta, setMinDelta] = useState('0');
+  const [maxRank, setMaxRank] = useState('0');
+  const [users, setUsers] = useState('');
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [creating, setCreating] = useState(false);
+
+  async function submit() {
+    if (!name.trim() || !webhookUrl.trim()) {
+      onError('请填写渠道名称和 Webhook 地址。');
+      return;
+    }
+    setCreating(true);
+    onError('');
+    try {
+      const watchUsers = users
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await api('/api/src-rank/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          channel_type: channelType,
+          webhook_url: webhookUrl.trim(),
+          secret: secret.trim(),
+          enabled: true,
+          filter: {
+            source_keys: selectedKeys.length ? selectedKeys : undefined,
+            min_delta: Number(minDelta) > 0 ? Number(minDelta) : undefined,
+            max_rank: Number(maxRank) > 0 ? Number(maxRank) : undefined,
+            watch_users: watchUsers.length ? watchUsers : undefined,
+          },
+        }),
+      });
+      setWebhookUrl('');
+      setSecret('');
+      setMinDelta('0');
+      setMaxRank('0');
+      setUsers('');
+      setSelectedKeys([]);
+      await onCreated();
+    } catch (e) {
+      onError(errorMessage(e));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  return (
+    <div className="space-y-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-4">
+      <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+        <Plus size={14} />
+        新增推送渠道
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>渠道名称</div>
+          <Field value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：飞书 SRC 通报群" />
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>通知类型</div>
+          <Select
+            value={channelType}
+            onChange={(e) => setChannelType(e.target.value as ChannelItem['channel_type'])}
+          >
+            <option value="feishu">飞书自定义机器人卡片</option>
+            <option value="wecom">企业微信群机器人</option>
+            <option value="dingtalk">钉钉群机器人</option>
+            <option value="telegram">Telegram Bot sendMessage URL</option>
+            <option value="webhook">自定义 JSON Webhook</option>
+          </Select>
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>仅推送前 N 名（0 为全部）</div>
+          <Select value={maxRank} onChange={(e) => setMaxRank(e.target.value)}>
+            <option value="0">全部名次</option>
+            <option value="5">仅前 5 名</option>
+            <option value="10">仅前 10 名</option>
+            <option value="20">仅前 20 名</option>
+            <option value="30">仅前 30 名</option>
+            <option value="50">仅前 50 名</option>
+          </Select>
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>最小推送积分增量（0 为全部）</div>
+          <Field type="number" min={0} value={minDelta} onChange={(e) => setMinDelta(e.target.value)} />
+        </label>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>Webhook URL</div>
+          <Field
+            value={webhookUrl}
+            onChange={(e) => setWebhookUrl(e.target.value)}
+            placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+          />
+        </label>
+        <label className="space-y-1 text-xs text-slate-600">
+          <div>{channelType === 'telegram' ? 'Telegram Chat ID' : '签名密钥 Secret（飞书/钉钉可选）'}</div>
+          <Field
+            type="password"
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            placeholder="未开启加签可留空"
+          />
+        </label>
+      </div>
+      <label className="block space-y-1 text-xs text-slate-600">
+        <div>仅关注指定白帽子（可选，逗号分隔；留空推送所有涨分人员）</div>
+        <Field value={users} onChange={(e) => setUsers(e.target.value)} placeholder="例如：Secx, Zhou_Hao_PolyU" />
+      </label>
+      <div className="space-y-1 text-xs text-slate-600">
+        <div>限定推送平台（全不选表示监控全部启用平台）</div>
+        <div className="flex flex-wrap gap-3 pt-1">
+          {sources.map((s) => (
+            <label key={s.source_key} className="flex items-center gap-1.5 text-xs">
+              <input
+                type="checkbox"
+                checked={selectedKeys.includes(s.source_key)}
+                onChange={(e) =>
+                  setSelectedKeys((prev) =>
+                    e.target.checked ? [...prev, s.source_key] : prev.filter((k) => k !== s.source_key),
+                  )
+                }
+              />
+              {s.name}
+            </label>
+          ))}
+        </div>
+      </div>
+      <div>
+        <Btn variant="primary" disabled={creating} onClick={() => void submit()}>
+          <Plus size={14} />
+          {creating ? '保存中…' : '添加推送渠道'}
+        </Btn>
+      </div>
+    </div>
+  );
+}
+
 export default function SrcRankWatch() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
@@ -343,17 +496,7 @@ export default function SrcRankWatch() {
   const [customTesting, setCustomTesting] = useState(false);
   const [customSaving, setCustomSaving] = useState(false);
   const [customPreview, setCustomPreview] = useState<TestPreviewResult | null>(null);
-
-  // New channel form
-  const [newChName, setNewChName] = useState('SRC 榜单通知');
-  const [newChType, setNewChType] = useState<ChannelItem['channel_type']>('feishu');
-  const [newChUrl, setNewChUrl] = useState('');
-  const [newChSecret, setNewChSecret] = useState('');
-  const [newChMinDelta, setNewChMinDelta] = useState('0');
-  const [newChMaxRank, setNewChMaxRank] = useState('0');
-  const [newChUsers, setNewChUsers] = useState('');
-  const [newChSources, setNewChSources] = useState<string[]>([]);
-  const [creatingCh, setCreatingCh] = useState(false);
+  const [customVendorSearch, setCustomVendorSearch] = useState('');
 
   // Load events + summary with silent auto-refresh (pauses when tab is hidden)
   useEffect(() => {
@@ -731,50 +874,6 @@ export default function SrcRankWatch() {
       setError(errorMessage(e));
     } finally {
       setCheckingKey('');
-    }
-  }
-
-  async function createChannel() {
-    if (!newChName.trim() || !newChUrl.trim()) {
-      setError('请填写渠道名称和 Webhook 地址。');
-      return;
-    }
-    setCreatingCh(true);
-    setError('');
-    setNotice('');
-    try {
-      const watchUsers = newChUsers
-        .split(/[,，\n]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      await api('/api/src-rank/channels', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newChName.trim(),
-          channel_type: newChType,
-          webhook_url: newChUrl.trim(),
-          secret: newChSecret.trim(),
-          enabled: true,
-          filter: {
-            source_keys: newChSources.length ? newChSources : undefined,
-            min_delta: Number(newChMinDelta) > 0 ? Number(newChMinDelta) : undefined,
-            max_rank: Number(newChMaxRank) > 0 ? Number(newChMaxRank) : undefined,
-            watch_users: watchUsers.length ? watchUsers : undefined,
-          },
-        }),
-      });
-      setNewChUrl('');
-      setNewChSecret('');
-      setNewChMinDelta('0');
-      setNewChMaxRank('0');
-      setNewChUsers('');
-      setNewChSources([]);
-      setNotice('推送渠道已添加，可点击「测试推送」验证卡片效果。');
-      await loadAdminExtras();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setCreatingCh(false);
     }
   }
 
@@ -1622,22 +1721,40 @@ export default function SrcRankWatch() {
                             placeholder="https://sec.example.com/rank"
                           />
                         </label>
-                        <label className="space-y-1 text-xs text-slate-600">
+                        <div className="space-y-1 text-xs text-slate-600">
                           <div>关联 AssetX 厂商（可选）</div>
-                          <Select
-                            value={customForm.vendor_id}
-                            onChange={(e) =>
-                              setCustomForm({ ...customForm, vendor_id: e.target.value })
-                            }
-                          >
-                            <option value="">不关联</option>
-                            {vendors.map((v) => (
-                              <option key={v.id} value={v.id}>
-                                {v.name}
-                              </option>
-                            ))}
-                          </Select>
-                        </label>
+                          <div className="flex gap-1.5">
+                            <Field
+                              aria-label="筛选关联厂商"
+                              className="w-24"
+                              value={customVendorSearch}
+                              onChange={(e) => setCustomVendorSearch(e.target.value)}
+                              placeholder="搜厂商"
+                            />
+                            <Select
+                              value={customForm.vendor_id}
+                              onChange={(e) =>
+                                setCustomForm({ ...customForm, vendor_id: e.target.value })
+                              }
+                            >
+                              <option value="">不关联</option>
+                              {vendors
+                                .filter(
+                                  (v) =>
+                                    !customVendorSearch.trim() ||
+                                    v.name
+                                      .toLowerCase()
+                                      .includes(customVendorSearch.trim().toLowerCase()),
+                                )
+                                .slice(0, 60)
+                                .map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.name}
+                                  </option>
+                                ))}
+                            </Select>
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1991,117 +2108,15 @@ export default function SrcRankWatch() {
                 </div>
               )}
 
-              {/* Create channel form */}
-              <div className="space-y-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-4">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
-                  <Plus size={14} />
-                  新增推送渠道
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <label className="space-y-1 text-xs text-slate-600">
-                    <div>渠道名称</div>
-                    <Field
-                      value={newChName}
-                      onChange={(e) => setNewChName(e.target.value)}
-                      placeholder="例如：飞书 SRC 通报群"
-                    />
-                  </label>
-                  <label className="space-y-1 text-xs text-slate-600">
-                    <div>通知类型</div>
-                    <Select
-                      value={newChType}
-                      onChange={(e) => setNewChType(e.target.value as ChannelItem['channel_type'])}
-                    >
-                      <option value="feishu">飞书自定义机器人卡片</option>
-                      <option value="wecom">企业微信群机器人</option>
-                      <option value="dingtalk">钉钉群机器人</option>
-                      <option value="telegram">Telegram Bot sendMessage URL</option>
-                      <option value="webhook">自定义 JSON Webhook</option>
-                    </Select>
-                  </label>
-                  <label className="space-y-1 text-xs text-slate-600">
-                    <div>仅推送前 N 名（0 为全部）</div>
-                    <Select
-                      value={newChMaxRank}
-                      onChange={(e) => setNewChMaxRank(e.target.value)}
-                    >
-                      <option value="0">全部名次</option>
-                      <option value="5">仅前 5 名</option>
-                      <option value="10">仅前 10 名</option>
-                      <option value="20">仅前 20 名</option>
-                      <option value="30">仅前 30 名</option>
-                      <option value="50">仅前 50 名</option>
-                    </Select>
-                  </label>
-                  <label className="space-y-1 text-xs text-slate-600">
-                    <div>最小推送积分增量（0 为全部）</div>
-                    <Field
-                      type="number"
-                      min={0}
-                      value={newChMinDelta}
-                      onChange={(e) => setNewChMinDelta(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="space-y-1 text-xs text-slate-600">
-                    <div>Webhook URL</div>
-                    <Field
-                      value={newChUrl}
-                      onChange={(e) => setNewChUrl(e.target.value)}
-                      placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                    />
-                  </label>
-                  <label className="space-y-1 text-xs text-slate-600">
-                    <div>
-                      {newChType === 'telegram'
-                        ? 'Telegram Chat ID'
-                        : '签名密钥 Secret（飞书/钉钉可选）'}
-                    </div>
-                    <Field
-                      type="password"
-                      value={newChSecret}
-                      onChange={(e) => setNewChSecret(e.target.value)}
-                      placeholder="未开启加签可留空"
-                    />
-                  </label>
-                </div>
-                <label className="block space-y-1 text-xs text-slate-600">
-                  <div>仅关注指定白帽子（可选，逗号分隔；留空推送所有涨分人员）</div>
-                  <Field
-                    value={newChUsers}
-                    onChange={(e) => setNewChUsers(e.target.value)}
-                    placeholder="例如：Secx, Zhou_Hao_PolyU"
-                  />
-                </label>
-                <div className="space-y-1 text-xs text-slate-600">
-                  <div>限定推送平台（全不选表示监控全部启用平台）</div>
-                  <div className="flex flex-wrap gap-3 pt-1">
-                    {sources.map((s) => (
-                      <label key={s.source_key} className="flex items-center gap-1.5 text-xs">
-                        <input
-                          type="checkbox"
-                          checked={newChSources.includes(s.source_key)}
-                          onChange={(e) =>
-                            setNewChSources((prev) =>
-                              e.target.checked
-                                ? [...prev, s.source_key]
-                                : prev.filter((k) => k !== s.source_key),
-                            )
-                          }
-                        />
-                        {s.name}
-                      </label>
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <Btn variant="primary" disabled={creatingCh} onClick={() => void createChannel()}>
-                    <Plus size={14} />
-                    {creatingCh ? '保存中…' : '添加推送渠道'}
-                  </Btn>
-                </div>
-              </div>
+              {/* Isolated create channel form so typing never re-renders the source cards */}
+              <ChannelCreateForm
+                sources={sources}
+                onError={setError}
+                onCreated={async () => {
+                  setNotice('推送渠道已添加，可点击「测试推送」验证卡片效果。');
+                  await loadAdminExtras();
+                }}
+              />
             </div>
           </div>
         )}
