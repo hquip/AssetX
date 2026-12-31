@@ -1,7 +1,38 @@
+import crypto from 'node:crypto';
+import https from 'node:https';
 import type { RankEntry, SrcRankAdapter } from './types';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function fetchLegacyTls(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      url,
+      {
+        headers,
+        timeout: timeoutMs,
+        secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (status < 200 || status >= 300) return reject(new Error(`http_${status}`));
+          resolve(text);
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+}
 
 async function fetchText(
   url: string,
@@ -13,17 +44,24 @@ async function fetchText(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
+  const reqHeaders = {
+    'User-Agent': UA,
+    Accept: 'application/json, text/plain, */*',
+    ...headers,
+  };
   try {
     const res = await fetch(url, {
-      headers: {
-        'User-Agent': UA,
-        Accept: 'application/json, text/plain, */*',
-        ...headers,
-      },
+      headers: reqHeaders,
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`http_${res.status}`);
     return await res.text();
+  } catch (err) {
+    const causeCode = String((err as any)?.cause?.code || '');
+    if (url.startsWith('https://') && causeCode === 'ERR_SSL_UNSAFE_LEGACY_RENEGOTIATION_DISABLED') {
+      return await fetchLegacyTls(url, reqHeaders, timeoutMs);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
