@@ -74,6 +74,7 @@ const createSourceSchema = z.object({
   interval_seconds: z.coerce.number().int().min(60).max(86400).optional().default(120),
   lookback_months: z.coerce.number().int().min(0).max(3).optional().default(1),
   min_delta_notify: z.coerce.number().int().min(1).max(1_000_000).optional().default(1),
+  max_rank_notify: z.coerce.number().int().min(0).max(500).optional().default(0),
   enabled: z.boolean().optional().default(true),
   custom_config: customConfigSchema,
 });
@@ -82,6 +83,7 @@ const channelFilterSchema = z
   .object({
     source_keys: z.array(z.string().max(40)).max(50).optional(),
     min_delta: z.coerce.number().min(0).max(1_000_000).optional(),
+    max_rank: z.coerce.number().int().min(0).max(500).optional(),
     watch_users: z.array(z.string().max(80)).max(200).optional(),
   })
   .optional()
@@ -305,8 +307,8 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
       .prepare(
         `INSERT INTO src_rank_sources(
            source_key,name,vendor_id,board_mode,site_url,is_custom,config_json,
-           enabled,interval_seconds,lookback_months,min_delta_notify,next_check_at
-         ) VALUES(?,?,?,?,?,1,?,?,?,?,?,0)`,
+           enabled,interval_seconds,lookback_months,min_delta_notify,max_rank_notify,next_check_at
+         ) VALUES(?,?,?,?,?,1,?,?,?,?,?,?,0)`,
       )
       .run(
         body.source_key,
@@ -319,6 +321,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
         body.interval_seconds,
         lookback,
         body.min_delta_notify,
+        body.max_rank_notify,
       );
 
     const sources = await listSrcRankSources(true);
@@ -341,6 +344,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
         interval_seconds: z.coerce.number().int().min(60).max(86400).optional(),
         lookback_months: z.coerce.number().int().min(0).max(3).optional(),
         min_delta_notify: z.coerce.number().int().min(1).max(1_000_000).optional(),
+        max_rank_notify: z.coerce.number().int().min(0).max(500).optional(),
         vendor_id: z.coerce.number().int().positive().nullable().optional(),
         custom_config: customConfigSchema.optional(),
       })
@@ -367,12 +371,13 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
     const lookback =
       nextBoardMode === 'monthly' ? (body.lookback_months ?? Number(cur.lookback_months)) : 0;
     const minDelta = body.min_delta_notify ?? Number(cur.min_delta_notify);
+    const maxRank = body.max_rank_notify ?? Number(cur.max_rank_notify || 0);
     const vendorId = body.vendor_id !== undefined ? body.vendor_id : cur.vendor_id;
 
     await db
       .prepare(
         `UPDATE src_rank_sources
-         SET name=?,board_mode=?,site_url=?,config_json=?,enabled=?,interval_seconds=?,lookback_months=?,min_delta_notify=?,vendor_id=?,next_check_at=0,last_error=''
+         SET name=?,board_mode=?,site_url=?,config_json=?,enabled=?,interval_seconds=?,lookback_months=?,min_delta_notify=?,max_rank_notify=?,vendor_id=?,next_check_at=0,last_error=''
          WHERE source_key=?`,
       )
       .run(
@@ -384,6 +389,7 @@ export default async function srcRankWatchRoutes(app: FastifyInstance) {
         interval,
         lookback,
         minDelta,
+        maxRank,
         vendorId,
         sourceKey,
       );

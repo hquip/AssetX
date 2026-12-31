@@ -110,7 +110,7 @@ const xiaomiAdapter: SrcRankAdapter = {
   async fetchPeriod(period, signal) {
     const { year, month } = parsePeriod(period);
     const items: RankEntry[] = [];
-    for (let page = 1; page <= 2; page++) {
+    for (let page = 1; page <= 6; page++) {
       const url = `https://sec.xiaomi.com/api/v1/hero/unit?measure=month&year=${year}&month=${month}&pageNum=${page}&pageSize=50&type=`;
       const res = await fetchJson<any>(url, { Referer: 'https://sec.xiaomi.com/hero' }, signal);
       if (res?.code !== 0) throw new Error(`xiaomi_code_${res?.code}`);
@@ -185,26 +185,32 @@ const tencentAdapter: SrcRankAdapter = {
     const items: RankEntry[] = [];
     const htmlUrl = `https://security.tencent.com/index.php/thanks?ranktype=month&year=${year}&month=${month}`;
     const html = await fetchText(htmlUrl, {}, signal);
-    const cardRe =
-      /<div[^>]+class="[^"]*v2-top3-card-(\d)[^"]*"[^>]*onclick="openProfileDialog\('([^']*)'\)"[^>]*>([\s\S]*?)<\/div>\s*<\/div>\s*<\/div>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = cardRe.exec(html)) !== null) {
-      const rank = Number(m[1]);
-      const openid = m[2]?.trim();
-      const body = m[3] || '';
-      const nameMatch = /<p[^>]+class="[^"]*v2-top3-username[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(body);
-      const scoreMatch =
-        /<p[^>]+class="[^"]*v2-top3-stat-value[^"]*"[^>]*>([\s\S]*?)<\/p>\s*<p[^>]+class="[^"]*v2-top3-stat-label[^"]*"[^>]*>\s*本月贡献/i.exec(
-          body,
+    const parts = html.split(/(?=<div[^>]+class="[^"]*v2-top3-card-\d)/i);
+    for (const part of parts.slice(1, 5)) {
+      const rankMatch = /v2-top3-card-(\d)/i.exec(part);
+      const openIdMatch = /openProfileDialog\(\s*['"]([^'"]+)['"]\s*\)/i.exec(part);
+      const nameMatch = /<p[^>]+class="[^"]*v2-top3-username[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(part);
+      const teamMatch = /<span[^>]+class="[^"]*v2-top3-level[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(part);
+      const monthScoreMatch =
+        /<p[^>]+class="[^"]*v2-top3-stat-value[^"]*"[^>]*>([^<]+)<\/p>\s*<p[^>]+class="[^"]*v2-top3-stat-label[^"]*"[^>]*>\s*(?:本月贡献|该月贡献|月度贡献|贡献值)/i.exec(
+          part,
         );
+      const wideScoreMatch =
+        /<div[^>]+class="[^"]*v2-top3-stat-wide[^"]*"[^>]*>\s*<p[^>]+class="[^"]*v2-top3-stat-value[^"]*"[^>]*>([^<]+)<\/p>/i.exec(
+          part,
+        );
+      const rank = rankMatch ? Number(rankMatch[1]) : 0;
       const nick = nameMatch ? decodeHtml(nameMatch[1]) : '';
-      const score = scoreMatch ? parseScore(decodeHtml(scoreMatch[1])) : 0;
+      const rawScore = monthScoreMatch ? monthScoreMatch[1] : wideScoreMatch ? wideScoreMatch[1] : '0';
+      const score = parseScore(decodeHtml(rawScore));
+      const teamClean = teamMatch ? decodeHtml(teamMatch[1]).replace(/^团队[:：]\s*/, '').trim() : '';
       if (nick && rank >= 1 && rank <= 3) {
         items.push({
-          userKey: openid ? `tx:${openid}` : normalizeNameKey(nick),
+          userKey: openIdMatch?.[1] ? `tx:${openIdMatch[1].trim()}` : normalizeNameKey(nick),
           displayName: nick,
           rank,
           score,
+          teamName: teamClean && teamClean !== '-' ? teamClean : undefined,
         });
       }
     }
@@ -245,7 +251,7 @@ const baiduAdapter: SrcRankAdapter = {
     const { year, month, lastDay } = parsePeriod(period);
     const mm = String(month).padStart(2, '0');
     const dd = String(lastDay).padStart(2, '0');
-    const url = `https://bsrc.baidu.com/v2/api/rank/user?startTime=${year}-${mm}-01&endTime=${year}-${mm}-${dd}&page=1&pageSize=50`;
+    const url = `https://bsrc.baidu.com/v2/api/rank/user?startTime=${year}-${mm}-01&endTime=${year}-${mm}-${dd}&page=1&pageSize=100`;
     const res = await fetchJson<any>(url, { Referer: 'https://bsrc.baidu.com/v2/' }, signal);
     if (res?.retcode !== 0) throw new Error(`baidu_code_${res?.retcode}`);
     const rows = Array.isArray(res?.retdata?.rank) ? res.retdata.rank : [];

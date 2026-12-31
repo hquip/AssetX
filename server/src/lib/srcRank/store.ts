@@ -43,6 +43,7 @@ export async function initSrcRankWatch(): Promise<void> {
     interval_seconds INTEGER NOT NULL DEFAULT 120,
     lookback_months INTEGER NOT NULL DEFAULT 1,
     min_delta_notify INTEGER NOT NULL DEFAULT 1,
+    max_rank_notify INTEGER NOT NULL DEFAULT 0,
     last_checked_at TEXT,
     last_ok_at TEXT,
     next_check_at BIGINT NOT NULL DEFAULT 0,
@@ -55,6 +56,9 @@ export async function initSrcRankWatch(): Promise<void> {
   );
   await db.exec(
     `ALTER TABLE src_rank_sources ADD COLUMN IF NOT EXISTS config_json TEXT NOT NULL DEFAULT '{}'`,
+  );
+  await db.exec(
+    `ALTER TABLE src_rank_sources ADD COLUMN IF NOT EXISTS max_rank_notify INTEGER NOT NULL DEFAULT 0`,
   );
 
   await db.exec(`CREATE TABLE IF NOT EXISTS src_rank_snapshots (
@@ -190,6 +194,7 @@ export function parseSourceRow(r: any): SrcRankSourceRow {
     interval_seconds: Number(r.interval_seconds),
     lookback_months: Number(r.lookback_months),
     min_delta_notify: Number(r.min_delta_notify),
+    max_rank_notify: Number(r.max_rank_notify || 0),
     last_checked_at: r.last_checked_at || null,
     last_ok_at: r.last_ok_at || null,
     next_check_at: Number(r.next_check_at),
@@ -316,7 +321,12 @@ export async function checkSrcRankSource(
         score: number;
       }>;
 
-      const diff = computeRankDiff(prevRows, entries, Number(sourceRow.min_delta_notify) || 1);
+      const diff = computeRankDiff(
+        prevRows,
+        entries,
+        Number(sourceRow.min_delta_notify) || 1,
+        Number(sourceRow.max_rank_notify) || 0,
+      );
       const nowIso = new Date().toISOString();
       const insertedEvents: SrcRankEventRow[] = [];
 

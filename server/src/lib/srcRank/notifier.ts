@@ -76,13 +76,16 @@ export function buildFeishuPayload(markdown: string, secret = '', nowMs = Date.n
 export function matchesChannelFilter(
   channel: SrcRankChannelRow,
   sourceKey: string,
-  event: Pick<SrcRankEventRow, 'display_name' | 'delta_score'>,
+  event: Pick<SrcRankEventRow, 'display_name' | 'delta_score' | 'new_rank'>,
 ): boolean {
   const f = channel.filter || {};
   if (Array.isArray(f.source_keys) && f.source_keys.length > 0 && !f.source_keys.includes(sourceKey)) {
     return false;
   }
   if (typeof f.min_delta === 'number' && f.min_delta > 0 && event.delta_score < f.min_delta) {
+    return false;
+  }
+  if (typeof f.max_rank === 'number' && f.max_rank > 0 && event.new_rank > f.max_rank) {
     return false;
   }
   if (Array.isArray(f.watch_users) && f.watch_users.length > 0) {

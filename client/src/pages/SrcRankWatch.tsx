@@ -70,6 +70,7 @@ type SourceItem = {
   interval_seconds: number;
   lookback_months: number;
   min_delta_notify: number;
+  max_rank_notify: number;
   last_checked_at: string | null;
   last_ok_at: string | null;
   failure_streak: number;
@@ -113,7 +114,7 @@ type ChannelItem = {
   webhook_url: string;
   has_secret: boolean;
   enabled: boolean;
-  filter: { source_keys?: string[]; min_delta?: number; watch_users?: string[] };
+  filter: { source_keys?: string[]; min_delta?: number; max_rank?: number; watch_users?: string[] };
   last_sent_at: string | null;
   last_error: string;
 };
@@ -154,6 +155,7 @@ type CustomFormState = {
   interval_seconds: number;
   lookback_months: number;
   min_delta_notify: number;
+  max_rank_notify: number;
   parser: 'json' | 'html_table';
   url_template: string;
   method: 'GET' | 'POST';
@@ -196,6 +198,7 @@ const EMPTY_CUSTOM_FORM: CustomFormState = {
   interval_seconds: 120,
   lookback_months: 1,
   min_delta_notify: 1,
+  max_rank_notify: 20,
   parser: 'json',
   url_template: '',
   method: 'GET',
@@ -328,6 +331,7 @@ export default function SrcRankWatch() {
   const [newChUrl, setNewChUrl] = useState('');
   const [newChSecret, setNewChSecret] = useState('');
   const [newChMinDelta, setNewChMinDelta] = useState('0');
+  const [newChMaxRank, setNewChMaxRank] = useState('0');
   const [newChUsers, setNewChUsers] = useState('');
   const [newChSources, setNewChSources] = useState<string[]>([]);
   const [creatingCh, setCreatingCh] = useState(false);
@@ -454,6 +458,7 @@ export default function SrcRankWatch() {
           interval_seconds: merged.interval_seconds,
           lookback_months: merged.lookback_months,
           min_delta_notify: merged.min_delta_notify,
+          max_rank_notify: merged.max_rank_notify,
           vendor_id: merged.vendor_id,
         }),
       });
@@ -497,6 +502,7 @@ export default function SrcRankWatch() {
       interval_seconds: src.interval_seconds,
       lookback_months: src.lookback_months,
       min_delta_notify: src.min_delta_notify,
+      max_rank_notify: src.max_rank_notify || 0,
       parser: cfg?.parser || 'json',
       url_template: cfg?.url_template || '',
       method: cfg?.method || 'GET',
@@ -564,6 +570,7 @@ export default function SrcRankWatch() {
         interval_seconds: Number(customForm.interval_seconds) || 120,
         lookback_months: customForm.board_mode === 'monthly' ? Number(customForm.lookback_months) : 0,
         min_delta_notify: Number(customForm.min_delta_notify) || 1,
+        max_rank_notify: Number(customForm.max_rank_notify) || 0,
         custom_config: buildCustomConfig(customForm),
       };
       if (customForm.editingKey) {
@@ -645,6 +652,7 @@ export default function SrcRankWatch() {
           filter: {
             source_keys: newChSources.length ? newChSources : undefined,
             min_delta: Number(newChMinDelta) > 0 ? Number(newChMinDelta) : undefined,
+            max_rank: Number(newChMaxRank) > 0 ? Number(newChMaxRank) : undefined,
             watch_users: watchUsers.length ? watchUsers : undefined,
           },
         }),
@@ -652,6 +660,7 @@ export default function SrcRankWatch() {
       setNewChUrl('');
       setNewChSecret('');
       setNewChMinDelta('0');
+      setNewChMaxRank('0');
       setNewChUsers('');
       setNewChSources([]);
       setNotice('推送渠道已添加，可点击「测试推送」验证卡片效果。');
@@ -1109,7 +1118,7 @@ export default function SrcRankWatch() {
                       : '新增自定义 SRC 监控源（支持任意公开 JSON API 或 HTML 表格）'}
                   </div>
 
-                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                     <label className="space-y-1 text-xs text-slate-600">
                       <div>平台名称 *</div>
                       <Field
@@ -1145,6 +1154,25 @@ export default function SrcRankWatch() {
                       >
                         <option value="monthly">月榜（支持当月+上月）</option>
                         <option value="total">实时总榜</option>
+                      </Select>
+                    </label>
+                    <label className="space-y-1 text-xs text-slate-600">
+                      <div>监测范围</div>
+                      <Select
+                        value={customForm.max_rank_notify}
+                        onChange={(e) =>
+                          setCustomForm({
+                            ...customForm,
+                            max_rank_notify: Number(e.target.value),
+                          })
+                        }
+                      >
+                        <option value={0}>全部名次</option>
+                        <option value={10}>仅前 10 名</option>
+                        <option value={20}>仅前 20 名</option>
+                        <option value={30}>仅前 30 名</option>
+                        <option value={50}>仅前 50 名</option>
+                        <option value={100}>仅前 100 名</option>
                       </Select>
                     </label>
                     <label className="space-y-1 text-xs text-slate-600">
@@ -1523,6 +1551,23 @@ export default function SrcRankWatch() {
                         </label>
                       )}
                       <label className="flex items-center gap-1.5">
+                        监测范围
+                        <Select
+                          value={src.max_rank_notify || 0}
+                          onChange={(e) =>
+                            void updateSource(src, { max_rank_notify: Number(e.target.value) })
+                          }
+                        >
+                          <option value={0}>全部名次</option>
+                          <option value={5}>仅前 5 名</option>
+                          <option value={10}>仅前 10 名</option>
+                          <option value={20}>仅前 20 名</option>
+                          <option value={30}>仅前 30 名</option>
+                          <option value={50}>仅前 50 名</option>
+                          <option value={100}>仅前 100 名</option>
+                        </Select>
+                      </label>
+                      <label className="flex items-center gap-1.5">
                         最小推送增量
                         <Select
                           value={src.min_delta_notify}
@@ -1608,6 +1653,9 @@ export default function SrcRankWatch() {
                           {ch.filter?.min_delta ? (
                             <span>最小增量：+{ch.filter.min_delta}</span>
                           ) : null}
+                          {ch.filter?.max_rank ? (
+                            <span>监测范围：前 {ch.filter.max_rank} 名</span>
+                          ) : null}
                           {ch.filter?.watch_users?.length ? (
                             <span>关注白帽子：{ch.filter.watch_users.join(', ')}</span>
                           ) : null}
@@ -1640,7 +1688,7 @@ export default function SrcRankWatch() {
                   <Plus size={14} />
                   新增推送渠道
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   <label className="space-y-1 text-xs text-slate-600">
                     <div>渠道名称</div>
                     <Field
@@ -1660,6 +1708,20 @@ export default function SrcRankWatch() {
                       <option value="dingtalk">钉钉群机器人</option>
                       <option value="telegram">Telegram Bot sendMessage URL</option>
                       <option value="webhook">自定义 JSON Webhook</option>
+                    </Select>
+                  </label>
+                  <label className="space-y-1 text-xs text-slate-600">
+                    <div>仅推送前 N 名（0 为全部）</div>
+                    <Select
+                      value={newChMaxRank}
+                      onChange={(e) => setNewChMaxRank(e.target.value)}
+                    >
+                      <option value="0">全部名次</option>
+                      <option value="5">仅前 5 名</option>
+                      <option value="10">仅前 10 名</option>
+                      <option value="20">仅前 20 名</option>
+                      <option value="30">仅前 30 名</option>
+                      <option value="50">仅前 50 名</option>
                     </Select>
                   </label>
                   <label className="space-y-1 text-xs text-slate-600">

@@ -51,6 +51,7 @@ export interface SrcRankSourceRow {
   interval_seconds: number;
   lookback_months: number;
   min_delta_notify: number;
+  max_rank_notify: number;
   last_checked_at: string | null;
   last_ok_at: string | null;
   next_check_at: number;
@@ -81,6 +82,7 @@ export type ChannelType = 'feishu' | 'wecom' | 'dingtalk' | 'telegram' | 'webhoo
 export interface ChannelFilter {
   source_keys?: string[];
   min_delta?: number;
+  max_rank?: number;
   watch_users?: string[];
 }
 

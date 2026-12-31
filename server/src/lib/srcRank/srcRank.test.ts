@@ -153,13 +153,46 @@ test('buildFeishuPayload formats card matching screenshot and signs when secret 
     webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test',
     secret: '',
     enabled: true,
-    filter: { source_keys: ['xiaomi', 'bytedance'], min_delta: 500 },
+    filter: { source_keys: ['xiaomi', 'bytedance'], min_delta: 500, max_rank: 15 },
     last_sent_at: null,
     last_error: '',
     created_at: '',
     updated_at: '',
   };
-  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000 }), true);
-  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 100 }), false);
-  assert.equal(matchesChannelFilter(ch, 'jd', { display_name: 'Secx', delta_score: 2000 }), false);
+  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000, new_rank: 11 }), true);
+  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 1000, new_rank: 20 }), false);
+  assert.equal(matchesChannelFilter(ch, 'bytedance', { display_name: 'Secx', delta_score: 100, new_rank: 11 }), false);
+  assert.equal(matchesChannelFilter(ch, 'jd', { display_name: 'Secx', delta_score: 2000, new_rank: 5 }), false);
+});
+
+test('computeRankDiff enforces maxRankNotify scope and cutoff tied-score guard', () => {
+  const prev = Array.from({ length: 25 }, (_, i) => ({
+    user_key: `u${i + 1}`,
+    display_name: `User${i + 1}`,
+    rank: i + 1,
+    score: 1000 - i * 30, // min score = 280 at rank 25
+  }));
+  const curr = prev.map((r) => ({
+    userKey: r.user_key,
+    displayName: r.display_name,
+    rank: r.rank,
+    score: r.score,
+  }));
+  // Case 1: rank 25 jumps into rank 6 (+2000) -> MUST be reported even when maxRankNotify=10
+  curr[24] = { userKey: 'u25', displayName: 'User25', rank: 6, score: 2280 };
+  // Case 2: rank 20 jumps to rank 15 (+500) -> outside top 10, MUST be filtered out
+  curr[19] = { userKey: 'u20', displayName: 'User20', rank: 15, score: 930 };
+  // Case 3: tied-score pagination boundary oscillation (new user with score <= 280 at rank 25) -> MUST be suppressed even with maxRankNotify=0
+  curr.push({ userKey: 'u26', displayName: 'TiedJitter', rank: 25, score: 280 });
+
+  const top10 = computeRankDiff(prev, curr, 1, 10);
+  assert.equal(top10.events.length, 1);
+  assert.equal(top10.events[0].displayName, 'User25');
+  assert.equal(top10.events[0].oldRank, 25);
+  assert.equal(top10.events[0].newRank, 6);
+  assert.equal(top10.events[0].deltaScore, 2000);
+
+  const all = computeRankDiff(prev, curr, 1, 0);
+  assert.equal(all.events.length, 2); // User25 & User20; TiedJitter suppressed!
+  assert.ok(!all.events.some((e) => e.displayName === 'TiedJitter'));
 });
